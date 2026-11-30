@@ -6350,6 +6350,7 @@ dependencies = [
  "solana-rpc-client-api",
  "solana-signature",
  "solana-transaction-status",
+ "tempfile",
  "yellowstone-grpc-proto",
 ]
 
@@ -6440,6 +6441,7 @@ dependencies = [
  "async-trait",
  "clap",
  "serde",
+ "serde_json",
  "shipstern",
  "shipstern-core",
  "solana-account-decoder-client-types",
