@@ -6438,6 +6438,7 @@ name = "shipstern-solana-rpc-source"
 version = "0.13.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "clap",
  "serde",
  "serde_json",
