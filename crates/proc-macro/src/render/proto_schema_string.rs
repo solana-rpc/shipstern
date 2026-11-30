@@ -308,7 +308,7 @@ fn render_account_dispatch(out: &mut String, message_name: &str, account_types: 
     writeln!(out, "  oneof account {{").unwrap();
 
     for (i, account) in account_types.iter().enumerate() {
-        let tag = i + 1;
+        let tag = super::account_parser::account_tag(i);
         let field_name = crate::utils::to_snake_case(&account.name);
 
         writeln!(out, "    {} {} = {};", account.name, field_name, tag).unwrap();

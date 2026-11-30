@@ -82,43 +82,10 @@ pub fn event_parser(
         pub fn resolve_events_from_logs(
             logs: &[String],
         ) -> Vec<#wrapper_ident> {
-            const PREFIX: &str = "Program data: ";
-            const PROGRAM_PREFIX: &str = "Program ";
-
-            fn invoked_program(line: &str) -> Option<&str> {
-                let line = line.strip_prefix(PROGRAM_PREFIX)?;
-                let (program, _) = line.split_once(" invoke [")?;
-                Some(program)
-            }
-
-            fn closes_invocation(line: &str) -> bool {
-                line.starts_with(PROGRAM_PREFIX)
-                    && (line.ends_with(" success") || line.contains(" failed:"))
-            }
-
-            let target_program = ::shipstern_core::Pubkey::new(PROGRAM_ID).to_string();
-            let mut invocation_stack = Vec::<String>::new();
+            let target_program = ::shipstern_core::Pubkey::new(PROGRAM_ID);
             let mut events = Vec::new();
 
-            for line in logs {
-                if let Some(program) = invoked_program(line) {
-                    invocation_stack.push(program.to_owned());
-                    continue;
-                }
-
-                if closes_invocation(line) {
-                    invocation_stack.pop();
-                    continue;
-                }
-
-                let Some(encoded) = line.strip_prefix(PREFIX) else {
-                    continue;
-                };
-
-                if invocation_stack.last().map(String::as_str) != Some(target_program.as_str()) {
-                    continue;
-                }
-
+            for encoded in ::shipstern_core::log_messages::program_data(logs, &target_program) {
                 let Some(decoded) = shipstern_parser::base64::Engine::decode(
                     &shipstern_parser::base64::engine::general_purpose::STANDARD,
                     encoded.trim(),
