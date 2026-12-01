@@ -19,6 +19,11 @@ and adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - `shipstern`: a `FilterPipeline` transaction include replaces the parser's program key, and the user's exclude, vote and signature values now apply; `Prefilter::merge` dropped them. A broad include key such as wSOL makes the server send more transactions ([#395](https://github.com/solana-rpc/shipstern/pull/395) by @senzenn).
+- `shipstern-solana-rpc-source`: each account carries the slot the RPC server read it at (the response's context slot). It used to carry the slot from a `getSlot` call made before the request. The source no longer makes that call. A reply without a context slot fails the run ([#492](https://github.com/solana-rpc/shipstern/pull/492) by @senzenn, from [#435](https://github.com/solana-rpc/shipstern/pull/435) by @Estereg).
+- `shipstern-solana-rpc-source`: the first failing owner aborts the other owners' requests, and a stopped runtime returns `ReceiverDropped` instead of an error ([#492](https://github.com/solana-rpc/shipstern/pull/492) by @senzenn, from [#436](https://github.com/solana-rpc/shipstern/pull/436) by @Estereg).
+- `shipstern-solana-snapshot-source`: the bank load no longer holds a runtime worker for its minutes of blocking work ([#492](https://github.com/solana-rpc/shipstern/pull/492) by @senzenn, from [#432](https://github.com/solana-rpc/shipstern/pull/432) by @Estereg).
+- `shipstern-solana-snapshot-source`: a stopped runtime stops the account sends and the source returns `ReceiverDropped`. It used to log one error per account and report `Completed`. The scan still walks the rest of the ledger ([#492](https://github.com/solana-rpc/shipstern/pull/492) by @senzenn, from [#403](https://github.com/solana-rpc/shipstern/pull/403) by @Estereg).
+- `shipstern-mock`: fixture fetching no longer panics when parallel tests create the `fixtures` directory at once. Each fixture file is written through a temp file and a rename, so a concurrent reader never sees a half-written fixture ([#492](https://github.com/solana-rpc/shipstern/pull/492) by @senzenn, from [#421](https://github.com/solana-rpc/shipstern/pull/421) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
