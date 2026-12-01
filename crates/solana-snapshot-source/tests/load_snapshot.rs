@@ -7,7 +7,7 @@ use std::{
 use agave_fs::io_setup::IoSetupState;
 use agave_snapshots::{snapshot_config::SnapshotConfig, SnapshotKind, SnapshotVersion};
 use shipstern::sources::{FromConfig, SourceContext, SourceExitStatus, SourceTrait};
-use shipstern_core::{Filters, Prefilter};
+use shipstern_core::{AccountFilter, Filters, LamportsCmp, Prefilter};
 use shipstern_solana_snapshot_source::{
     SolanaSnapshot, SolanaSnapshotConfig, SolanaSnapshotSource,
 };
@@ -278,4 +278,45 @@ async fn a_receiver_dropped_mid_scan_is_receiver_dropped() {
         matches!(result, Ok(SourceExitStatus::ReceiverDropped)),
         "got {result:?}"
     );
+}
+
+/// A prefilter without keys or owners matches any account, as on the gRPC server.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prefilter_without_keys_or_owners_receives_the_matching_accounts() {
+    let ledger = ledger_with_full_archive();
+    let prefilter = Prefilter::builder()
+        .accounts_include_all()
+        .account_filters([AccountFilter::Lamports(LamportsCmp::Eq(LAMPORTS_PER_SOL))])
+        .build()
+        .expect("build the prefilter");
+    let filters = Filters::new(HashMap::from([("all".to_string(), prefilter)]));
+    let (tx, mut rx) = mpsc::channel(8);
+    let source = source_for(ledger.path(), 8);
+
+    let connect =
+        tokio::spawn(async move { source.connect(SourceContext::new(filters, tx)).await });
+
+    let mut received = Vec::new();
+    while let Some(update) = rx.recv().await {
+        let update = update.expect("no stream error");
+        let Some(UpdateOneof::Account(account)) = update.update_oneof else {
+            continue;
+        };
+        let info = account.account.expect("account info");
+
+        assert_eq!(update.filters, vec!["all"]);
+        assert_eq!(
+            info.lamports, LAMPORTS_PER_SOL,
+            "the lamports filter applies"
+        );
+        received.push(info.pubkey);
+    }
+
+    let result = connect.await.expect("the source task does not panic");
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    assert!(received.contains(&RECIPIENT.to_bytes().to_vec()));
 }
