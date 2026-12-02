@@ -18,7 +18,7 @@ and adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- `shipstern-yellowstone-grpc-source`, `shipstern-yellowstone-fumarole-source`: `{config:?}` no longer prints the `x_token`, and `--help` no longer shows the `X_TOKEN` env value. `CoordinatorSourceConfig` gets the same redaction through the flattened gRPC config.
+- `shipstern-yellowstone-grpc-source`, `shipstern-yellowstone-fumarole-source`: `{config:?}` no longer prints the `x_token`, and `--help` no longer shows the `X_TOKEN` env value. `CoordinatorSourceConfig` gets the same redaction through the flattened gRPC config ([#496](https://github.com/solana-rpc/shipstern/pull/496) by @Estereg).
 - `shipstern`: a `FilterPipeline` transaction include replaces the parser's program key, and the user's exclude, vote and signature values now apply; `Prefilter::merge` dropped them. A broad include key such as wSOL makes the server send more transactions ([#395](https://github.com/solana-rpc/shipstern/pull/395) by @senzenn).
 
 ## [0.13.0] - 2026-11-12
