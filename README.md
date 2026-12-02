@@ -184,8 +184,9 @@ struct MyResolver;
 impl my_program::InstructionResolver for MyResolver {
     fn resolve(
         &self,
-        accounts: &[shipstern_core::KeyBytes<32>],
+        accounts: &[shipstern_core::Pubkey],
         data: &[u8],
+        path: &shipstern_core::instruction::Path,
     ) -> Result<my_program::Instructions, ParseError> {
         // Custom disambiguation logic for the ambiguous discriminator.
         if data.first() == Some(&0x09) {
@@ -193,7 +194,7 @@ impl my_program::InstructionResolver for MyResolver {
         }
 
         // Delegate everything else to the default resolver.
-        my_program::resolve_instruction_default(accounts, data)
+        my_program::resolve_instruction_default(accounts, data, path)
     }
 }
 
