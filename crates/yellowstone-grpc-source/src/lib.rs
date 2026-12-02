@@ -64,14 +64,14 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT_RESUME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Yellowstone connection configuration.
-#[derive(Debug, clap::Args, serde::Deserialize, Clone)]
+#[derive(clap::Args, serde::Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct YellowstoneGrpcConfig {
     /// The endpoint of the Yellowstone server.
     #[arg(long, env)]
     pub endpoint: String,
     /// The token to use for authentication.
-    #[arg(long, env)]
+    #[arg(long, env, hide_env_values = true)]
     pub x_token: Option<String>,
     /// The timeout for the connection.
     #[arg(long, env, default_value_t = 120)]
@@ -123,6 +123,24 @@ pub struct YellowstoneGrpcConfig {
     /// doubles each wait with no cap, so after a few attempts the gap is longer than the window.
     #[arg(long, env)]
     pub reconnect_max_retries: Option<u32>,
+}
+
+// Written by hand so a `{config:?}` never prints the token.
+impl std::fmt::Debug for YellowstoneGrpcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("YellowstoneGrpcConfig")
+            .field("endpoint", &self.endpoint)
+            .field("x_token", &self.x_token.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
+            .field("commitment_level", &self.commitment_level)
+            .field("from_slot", &self.from_slot)
+            .field("accounts_data_slice", &self.accounts_data_slice)
+            .field("max_decoding_message_size", &self.max_decoding_message_size)
+            .field("accept_compression", &self.accept_compression)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .field("reconnect_max_retries", &self.reconnect_max_retries)
+            .finish()
+    }
 }
 
 impl YellowstoneGrpcConfig {
@@ -1747,5 +1765,36 @@ mod tests {
             "exit: {:?}",
             run.exit
         );
+    }
+
+    /// `{config:?}` shows that a token is set, never its value.
+    #[test]
+    fn debug_hides_the_token() {
+        let config = config_from(
+            r#"
+            endpoint = "https://example.rpcpool.com"
+            x-token = "secret-token"
+            timeout = 60
+            "#,
+        );
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("secret-token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// The help text shows the env var name for the token, never its value.
+    #[test]
+    fn help_hides_the_token_value() {
+        use clap::Args;
+
+        let command = YellowstoneGrpcConfig::augment_args(clap::Command::new("test"));
+        let token = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "x_token")
+            .expect("the config has an x_token argument");
+
+        assert!(token.is_hide_env_values_set());
     }
 }
