@@ -377,6 +377,7 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
             SplConfidentialTransferInstruction::Withdraw => {
                 let data = decode_instruction_data::<WithdrawInstructionData>(&ix.data[1..])
                     .parse_err("Error decoding confidential Withdraw data")?;
+
                 let proofs = read_proof_accounts(ix, 2, [
                     data.equality_proof_instruction_offset,
                     data.range_proof_instruction_offset,
@@ -402,6 +403,7 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
             SplConfidentialTransferInstruction::Transfer => {
                 let data = decode_instruction_data::<TransferInstructionData>(&ix.data[1..])
                     .parse_err("Error decoding confidential Transfer data")?;
+
                 let proofs = read_proof_accounts(ix, 3, [
                     data.equality_proof_instruction_offset,
                     data.ciphertext_validity_proof_instruction_offset,
@@ -746,6 +748,15 @@ mod tests {
         assert_eq!(a.instructions_sysvar, Some(pk(4)));
         assert_eq!(a.equality_context, None);
         assert_eq!(a.ciphertext_validity_context, Some(pk(5)));
+        assert_eq!(a.range_context, None);
+        assert_eq!(a.owner, pk(6));
+
+        // Only the equality proof is pre-verified. Slots 0 and 2 differ, so a swap fails.
+        let a = parse_transfer([0, 1, 2], &[1, 2, 3, 4, 5, 6]).unwrap();
+
+        assert_eq!(a.instructions_sysvar, Some(pk(4)));
+        assert_eq!(a.equality_context, Some(pk(5)));
+        assert_eq!(a.ciphertext_validity_context, None);
         assert_eq!(a.range_context, None);
         assert_eq!(a.owner, pk(6));
     }

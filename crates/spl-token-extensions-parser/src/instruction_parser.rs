@@ -567,6 +567,28 @@ mod tests {
         assert_eq!(h.accounts.source_accounts, vec![pk(2), pk(3), pk(4)]);
     }
 
+    #[tokio::test]
+    async fn harvest_withheld_tokens_accepts_no_source_accounts() {
+        use crate::extensions::transfer_fee_instruction::Instruction as Ix;
+
+        let ix =
+            spl_token_2022::extension::transfer_fee::instruction::harvest_withheld_tokens_to_mint(
+                &spl_token_2022::ID,
+                &key(1),
+                &[],
+            )
+            .unwrap();
+
+        let parsed = InstructionParser.parse(&update_from(&ix)).await.unwrap();
+
+        let Ix::HarvestWithheldTokensToMint(h) = transfer_fee_ix(parsed) else {
+            panic!("expected HarvestWithheldTokensToMint");
+        };
+
+        assert_eq!(h.accounts.mint, pk(1));
+        assert!(h.accounts.source_accounts.is_empty());
+    }
+
     /// Every parser gets every instruction, so an SPL Token transfer must come back Filtered.
     #[tokio::test]
     async fn spl_token_instruction_is_filtered() {

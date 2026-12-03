@@ -210,19 +210,21 @@ impl InstructionParser {
                 check_min_accounts_req(accounts_len, 7)?;
 
                 // The program rejects an unpaired trailing account, so a lone one is not data.
-                let (validator_stake_accounts, transient_stake_accounts) = ix.accounts[7..]
-                    .chunks(2)
-                    .map(|pair| match pair {
-                        [validator, transient] => Ok((
+                let (pairs, []) = ix.accounts[7..].as_chunks::<2>() else {
+                    return Err(ParseError::from(
+                        "UpdateValidatorListBalance: unpaired trailing stake account".to_owned(),
+                    ));
+                };
+
+                let (validator_stake_accounts, transient_stake_accounts) = pairs
+                    .iter()
+                    .map(|[validator, transient]| {
+                        (
                             crate::Pubkey::new(validator.into_bytes()),
                             crate::Pubkey::new(transient.into_bytes()),
-                        )),
-                        _ => Err(ParseError::from(
-                            "UpdateValidatorListBalance: unpaired trailing stake account"
-                                .to_owned(),
-                        )),
+                        )
                     })
-                    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
+                    .unzip();
 
                 Out::UpdateValidatorListBalance(UpdateValidatorListBalanceInstruction {
                     accounts: UpdateValidatorListBalanceAccounts {
