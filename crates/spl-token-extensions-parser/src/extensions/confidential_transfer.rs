@@ -14,7 +14,7 @@ use crate::{decode_extension_ix_type, ExtensionInstructionParser, Pubkey};
 
 /// The accounts that sit between the fixed accounts and the owner of a proof-carrying instruction.
 struct ProofAccounts<const N: usize> {
-    sysvar: Option<Pubkey>,
+    instructions_sysvar: Option<Pubkey>,
     /// One slot per proof, in the order of the offsets. `Some` when the offset is `0`.
     contexts: [Option<Pubkey>; N],
     owner_index: usize,
@@ -33,7 +33,7 @@ fn read_proof_accounts<const N: usize>(
 
     check_min_accounts_req(ix.accounts.len(), owner_index + 1)?;
 
-    let sysvar = has_sysvar.then(|| Pubkey::new(ix.accounts[first].0));
+    let instructions_sysvar = has_sysvar.then(|| Pubkey::new(ix.accounts[first].0));
 
     let mut next = first + usize::from(has_sysvar);
     let contexts = offsets.map(|offset| {
@@ -48,7 +48,7 @@ fn read_proof_accounts<const N: usize>(
     });
 
     Ok(ProofAccounts {
-        sysvar,
+        instructions_sysvar,
         contexts,
         owner_index,
     })
@@ -375,8 +375,6 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
             },
 
             SplConfidentialTransferInstruction::Withdraw => {
-                check_min_accounts_req(accounts_len, 4)?;
-
                 let data = decode_instruction_data::<WithdrawInstructionData>(&ix.data[1..])
                     .parse_err("Error decoding confidential Withdraw data")?;
                 let proofs = read_proof_accounts(ix, 2, [
@@ -389,7 +387,7 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
                     accounts: WithdrawAccounts {
                         source_account: crate::Pubkey::new(ix.accounts[0].0),
                         mint: crate::Pubkey::new(ix.accounts[1].0),
-                        instructions_sysvar: proofs.sysvar,
+                        instructions_sysvar: proofs.instructions_sysvar,
                         equality_context,
                         range_context,
                         owner: crate::Pubkey::new(ix.accounts[proofs.owner_index].0),
@@ -402,8 +400,6 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
             },
 
             SplConfidentialTransferInstruction::Transfer => {
-                check_min_accounts_req(accounts_len, 5)?;
-
                 let data = decode_instruction_data::<TransferInstructionData>(&ix.data[1..])
                     .parse_err("Error decoding confidential Transfer data")?;
                 let proofs = read_proof_accounts(ix, 3, [
@@ -419,7 +415,7 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
                         source_account: crate::Pubkey::new(ix.accounts[0].0),
                         mint: crate::Pubkey::new(ix.accounts[1].0),
                         destination: crate::Pubkey::new(ix.accounts[2].0),
-                        instructions_sysvar: proofs.sysvar,
+                        instructions_sysvar: proofs.instructions_sysvar,
                         equality_context,
                         ciphertext_validity_context,
                         range_context,
