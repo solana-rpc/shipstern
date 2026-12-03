@@ -7,6 +7,10 @@ and adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `shipstern-yellowstone-grpc-source`: HTTP/2 keepalive in every mode, and a 30 s idle timeout in the slot checkpoint mode. A stream with nothing but pings for 30 s counts as lost, and the source subscribes again from the checkpoint ([#483](https://github.com/solana-rpc/shipstern/pull/483) by @senzenn).
+
 ### Changed
 
 - **Breaking** `shipstern-proc-macro` and the instruction parser crates: instruction parsers select their program with `transaction_accounts_include`, not `transaction_accounts`. The runtime merges all instruction parsers into one filter, so it received only transactions that touched every program. Include keys merged into `InstructionPipeline::ID` now widen it ([#395](https://github.com/solana-rpc/shipstern/pull/395), from #340 by @hack-wrench and @senzenn).
@@ -17,6 +21,10 @@ and adheres to [Semantic Versioning](https://semver.org/).
 - `shipstern`: a `FilterPipeline` transaction include replaces the parser's program key, and the user's exclude, vote and signature values now apply; `Prefilter::merge` dropped them. A broad include key such as wSOL makes the server send more transactions ([#395](https://github.com/solana-rpc/shipstern/pull/395) by @senzenn).
 - `shipstern-proc-macro`: a `shortU16` struct field (plain, optional, repeated or fixed-array) is read as the 1 to 3 byte compact-u16 it is on the wire, not as a 2-byte `u16`. Before, every field after it decoded from the wrong offset ([#437](https://github.com/solana-rpc/shipstern/pull/437) by @Estereg).
 - `shipstern-proc-macro`: a number field with `endian: be` is read big-endian, whether plain, optional, repeated or fixed-array. Before, it decoded byte-swapped with no error ([#438](https://github.com/solana-rpc/shipstern/pull/438) by @Estereg).
+- `shipstern-spl-token-parser`: a parsed `Multisig` account lists only its first `n` signers. Before, it listed all 11 slots of the fixed array, so the unused ones showed as default keys ([#490](https://github.com/solana-rpc/shipstern/pull/490) by @senzenn, from [#399](https://github.com/solana-rpc/shipstern/pull/399) by @Estereg).
+- `shipstern-spl-token-extensions-parser`: the transfer fee `WithdrawWithheldTokensFromAccounts` reads the last `num_token_accounts` accounts as the sources and the accounts between the authority and the sources as the multisig signers, as the Token-2022 processor does. Before, it read the first `num_token_accounts` accounts after the authority as sources, so a multisig authority mixed the two lists. An instruction with fewer accounts than `num_token_accounts` after the authority holds only sources and parses, as the program allows; the parser rejected it ([#490](https://github.com/solana-rpc/shipstern/pull/490) by @senzenn, from [#411](https://github.com/solana-rpc/shipstern/pull/411) by @Estereg).
+- `shipstern-spl-token-extensions-parser`: the confidential transfer fee `WithdrawWithheldTokensFromAccounts` reads the last `num_token_accounts` accounts as the sources and the accounts between the authority and the sources as the multisig signers, as the Token-2022 processor does. Before, it listed the signers among the sources and left `multisig_signers` empty. An instruction with fewer accounts than `num_token_accounts` after the authority holds only sources and parses, as the program allows. The 4 fixed accounts alone also parse; the parser required 5. Instruction data with the wrong length is now an error, as the program rejects it ([#490](https://github.com/solana-rpc/shipstern/pull/490) by @senzenn, from [#459](https://github.com/solana-rpc/shipstern/pull/459) by @Estereg).
+- `shipstern-spl-token-extensions-parser`: a confidential `HarvestWithheldTokensToMint` with no source accounts parses. The program requires only the mint; the parser required a source too and rejected valid instructions ([#490](https://github.com/solana-rpc/shipstern/pull/490) by @senzenn, from [#465](https://github.com/solana-rpc/shipstern/pull/465) by @Estereg).
 
 ## [0.13.0] - 2026-11-12
 
