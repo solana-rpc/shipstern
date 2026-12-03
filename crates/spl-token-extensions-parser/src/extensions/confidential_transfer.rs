@@ -12,7 +12,7 @@ use spl_token_2022::{
 
 use crate::{decode_extension_ix_type, ExtensionInstructionParser, Pubkey};
 
-/// The accounts that sit between the fixed accounts and the owner of a proof-carrying instruction.
+/// The proof accounts of a proof-carrying instruction, and the index of the owner after them.
 struct ProofAccounts<const N: usize> {
     instructions_sysvar: Option<Pubkey>,
     /// One slot per proof, in the order of the offsets. `Some` when the offset is `0`.
@@ -24,28 +24,25 @@ struct ProofAccounts<const N: usize> {
 /// state account per proof whose offset is `0`, then the owner.
 fn read_proof_accounts<const N: usize>(
     ix: &InstructionUpdate,
-    first: usize,
+    proof_start: usize,
     offsets: [i8; N],
 ) -> Result<ProofAccounts<N>> {
     let has_sysvar = offsets.iter().any(|offset| *offset != 0);
     let context_count = offsets.iter().filter(|offset| **offset == 0).count();
-    let owner_index = first + usize::from(has_sysvar) + context_count;
+    let owner_index = proof_start + usize::from(has_sysvar) + context_count;
 
     check_min_accounts_req(ix.accounts.len(), owner_index + 1)?;
 
-    let instructions_sysvar = has_sysvar.then(|| Pubkey::new(ix.accounts[first].0));
+    let instructions_sysvar = has_sysvar.then(|| Pubkey::new(ix.accounts[proof_start].0));
 
-    let mut next = first + usize::from(has_sysvar);
-    let contexts = offsets.map(|offset| {
-        if offset != 0 {
-            return None;
+    let mut contexts = [None; N];
+    let mut next = proof_start + usize::from(has_sysvar);
+    for (context, offset) in contexts.iter_mut().zip(offsets) {
+        if offset == 0 {
+            *context = Some(Pubkey::new(ix.accounts[next].0));
+            next += 1;
         }
-
-        let context = Pubkey::new(ix.accounts[next].0);
-        next += 1;
-
-        Some(context)
-    });
+    }
 
     Ok(ProofAccounts {
         instructions_sysvar,
@@ -524,6 +521,11 @@ impl ExtensionInstructionParser for ConfidentialTransferIx {
             SplConfidentialTransferInstruction::ConfigureAccountWithRegistry => {
                 check_min_accounts_req(accounts_len, 3)?;
 
+                // Token-2022 needs the system program after a payer.
+                if accounts_len > 3 {
+                    check_min_accounts_req(accounts_len, 5)?;
+                }
+
                 oneof::Instruction::ConfigureAccountWithRegistry(
                     oneof::ConfigureAccountWithRegistry {
                         accounts: ConfigureAccountWithRegistryAccounts {
@@ -593,8 +595,10 @@ mod tests {
     }
 
     #[test]
-    fn configure_with_registry_without_the_registry_is_rejected() {
+    fn configure_with_registry_with_missing_accounts_is_rejected() {
         assert!(parse_configure_with_registry(&[1, 2]).is_err());
+        // A payer without the system program.
+        assert!(parse_configure_with_registry(&[1, 2, 3, 4]).is_err());
     }
 
     fn update(data: Vec<u8>, accounts: &[u8]) -> InstructionUpdate {
@@ -751,7 +755,8 @@ mod tests {
         assert_eq!(a.range_context, None);
         assert_eq!(a.owner, pk(6));
 
-        // Only the equality proof is pre-verified. Slots 0 and 2 differ, so a swap fails.
+        // Only the equality proof is in a context account.
+        // A swap of the equality and range offsets fails this case.
         let a = parse_transfer([0, 1, 2], &[1, 2, 3, 4, 5, 6]).unwrap();
 
         assert_eq!(a.instructions_sysvar, Some(pk(4)));
@@ -767,6 +772,32 @@ mod tests {
 
         assert_eq!(a.owner, pk(7));
         assert_eq!(a.multisig_signers, vec![pk(8), pk(9)]);
+    }
+
+    #[test]
+    fn withdraw_and_transfer_reject_data_of_the_wrong_length() {
+        // All offsets are 0, so 7 accounts are enough for both layouts.
+        let accounts = [1, 2, 3, 4, 5, 6, 7];
+        let cases = [
+            encode(
+                ConfidentialTransferInstruction::Withdraw,
+                &WithdrawInstructionData::zeroed(),
+            ),
+            encode(
+                ConfidentialTransferInstruction::Transfer,
+                &TransferInstructionData::zeroed(),
+            ),
+        ];
+
+        for data in cases {
+            let short = data[..data.len() - 1].to_vec();
+            let mut long = data.clone();
+            long.push(0);
+
+            assert!(ConfidentialTransferIx::try_parse(&update(data, &accounts)).is_ok());
+            assert!(ConfidentialTransferIx::try_parse(&update(short, &accounts)).is_err());
+            assert!(ConfidentialTransferIx::try_parse(&update(long, &accounts)).is_err());
+        }
     }
 
     #[test]

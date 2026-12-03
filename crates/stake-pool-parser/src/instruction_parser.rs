@@ -211,20 +211,19 @@ impl InstructionParser {
 
                 // The program rejects an unpaired trailing account, so a lone one is not data.
                 let (pairs, []) = ix.accounts[7..].as_chunks::<2>() else {
-                    return Err(ParseError::from(
-                        "UpdateValidatorListBalance: unpaired trailing stake account".to_owned(),
-                    ));
+                    return Err(ParseError::from(format!(
+                        "UpdateValidatorListBalance: unpaired trailing account, got {} accounts",
+                        ix.accounts.len()
+                    )));
                 };
 
-                let (validator_stake_accounts, transient_stake_accounts) = pairs
+                let stake_account_pairs = pairs
                     .iter()
-                    .map(|[validator, transient]| {
-                        (
-                            crate::Pubkey::new(validator.into_bytes()),
-                            crate::Pubkey::new(transient.into_bytes()),
-                        )
+                    .map(|[validator, transient]| StakeAccountPair {
+                        validator_stake_account: crate::Pubkey::new(validator.into_bytes()),
+                        transient_stake_account: crate::Pubkey::new(transient.into_bytes()),
                     })
-                    .unzip();
+                    .collect();
 
                 Out::UpdateValidatorListBalance(UpdateValidatorListBalanceInstruction {
                     accounts: UpdateValidatorListBalanceAccounts {
@@ -237,8 +236,7 @@ impl InstructionParser {
                         clock: crate::Pubkey::new(ix.accounts[4].into_bytes()),
                         sysvar_stake_history: crate::Pubkey::new(ix.accounts[5].into_bytes()),
                         stake_program: crate::Pubkey::new(ix.accounts[6].into_bytes()),
-                        validator_stake_accounts,
-                        transient_stake_accounts,
+                        stake_account_pairs,
                     },
                     args: UpdateValidatorListBalanceArgs {
                         start_index,
@@ -758,8 +756,16 @@ mod tests {
         };
 
         assert_eq!(ix.accounts.stake_program, key(7));
-        assert_eq!(ix.accounts.validator_stake_accounts, vec![key(8), key(10)]);
-        assert_eq!(ix.accounts.transient_stake_accounts, vec![key(9), key(11)]);
+        assert_eq!(ix.accounts.stake_account_pairs, vec![
+            StakeAccountPair {
+                validator_stake_account: key(8),
+                transient_stake_account: key(9),
+            },
+            StakeAccountPair {
+                validator_stake_account: key(10),
+                transient_stake_account: key(11),
+            },
+        ]);
         assert_eq!(ix.args.start_index, 3);
     }
 
@@ -773,8 +779,7 @@ mod tests {
             panic!("Invalid Instruction");
         };
 
-        assert!(ix.accounts.validator_stake_accounts.is_empty());
-        assert!(ix.accounts.transient_stake_accounts.is_empty());
+        assert!(ix.accounts.stake_account_pairs.is_empty());
     }
 
     #[test]

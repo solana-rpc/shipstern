@@ -284,8 +284,15 @@ pub struct UpdateValidatorListBalanceAccounts {
     pub clock: Pubkey,
     pub sysvar_stake_history: Pubkey,
     pub stake_program: Pubkey,
-    pub validator_stake_accounts: Vec<Pubkey>,
-    pub transient_stake_accounts: Vec<Pubkey>,
+    pub stake_account_pairs: Vec<StakeAccountPair>,
+}
+
+/// One of the N pairs of validator and transient stake accounts after the fixed accounts.
+#[shipstern]
+#[derive(Clone, PartialEq)]
+pub struct StakeAccountPair {
+    pub validator_stake_account: Pubkey,
+    pub transient_stake_account: Pubkey,
 }
 
 #[shipstern]

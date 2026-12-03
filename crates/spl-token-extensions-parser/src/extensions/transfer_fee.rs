@@ -270,6 +270,7 @@ impl ExtensionInstructionParser for TransferFeeIx {
             },
 
             SplTransferFeeInstruction::HarvestWithheldTokensToMint => {
+                // Only the mint is required; the program accepts an empty source list.
                 check_min_accounts_req(accounts_len, 1)?;
 
                 oneof::Instruction::HarvestWithheldTokensToMint(

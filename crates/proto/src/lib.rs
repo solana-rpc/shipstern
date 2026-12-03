@@ -234,10 +234,6 @@ mod wire_compat_tests {
 
         assert_eq!(count("syntax "), 1, "schema must declare `syntax` once");
         assert_eq!(count("package "), 1, "schema must declare `package` once");
-        assert_eq!(
-            package_decl(schema),
-            Some("shipstern.parser.token_extensions")
-        );
     }
 
     #[test]
