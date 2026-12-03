@@ -574,26 +574,6 @@ mod tests {
         assert!(matches!(res, Err(ParseError::Filtered)), "{res:?}");
     }
 
-    fn key(n: u8) -> solana_pubkey::Pubkey { solana_pubkey::Pubkey::new_from_array([n; 32]) }
-
-    fn update_from(ix: &solana_instruction::Instruction) -> InstructionUpdate {
-        InstructionUpdate {
-            program: shipstern_core::Pubkey::new(ix.program_id.to_bytes()),
-            accounts: ix
-                .accounts
-                .iter()
-                .map(|m| shipstern_core::Pubkey::new(m.pubkey.to_bytes()))
-                .collect(),
-            data: ix.data.clone(),
-            shared: Default::default(),
-            inner: vec![],
-            path: Path::new_single(0),
-            log_range: 0..0,
-        }
-    }
-
-    fn pk(n: u8) -> shipstern_core::Pubkey { shipstern_core::Pubkey::new([n; 32]) }
-
     #[tokio::test]
     async fn scaled_ui_amount_instructions_parse() {
         use crate::extensions::scaled_ui_amount_instruction::Instruction as Ix;
