@@ -545,6 +545,32 @@ mod tests {
         assert_eq!(args.amount, 100.mul(10u64.pow(args.decimals)));
     }
 
+    #[tokio::test]
+    async fn harvest_withheld_tokens_lists_every_source_account() {
+        use spl_token_2022::extension::transfer_fee::instruction::harvest_withheld_tokens_to_mint;
+
+        use crate::extensions::transfer_fee_instruction::Instruction as Ix;
+
+        let keys = [key(2), key(3), key(4)];
+
+        // The program needs only the mint, so an empty source list is valid too.
+        for (sources, expected) in [
+            (keys.iter().collect::<Vec<_>>(), vec![pk(2), pk(3), pk(4)]),
+            (vec![], vec![]),
+        ] {
+            let ix =
+                harvest_withheld_tokens_to_mint(&spl_token_2022::ID, &key(1), &sources).unwrap();
+            let parsed = InstructionParser.parse(&update_from(&ix)).await.unwrap();
+
+            let Ix::HarvestWithheldTokensToMint(h) = transfer_fee_ix(parsed) else {
+                panic!("expected HarvestWithheldTokensToMint");
+            };
+
+            assert_eq!(h.accounts.mint, pk(1));
+            assert_eq!(h.accounts.source_accounts, expected);
+        }
+    }
+
     /// Every parser gets every instruction, so an SPL Token transfer must come back Filtered.
     #[tokio::test]
     async fn spl_token_instruction_is_filtered() {

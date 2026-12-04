@@ -63,7 +63,7 @@ impl InstructionPipeline {
     /// Returns an error if any of the sub-pipelines return an error.
     pub async fn handle(&self, txn: &TransactionUpdate) -> Result<(), PipelineErrors> {
         let mut err = None;
-        let ixs = InstructionUpdate::build_from_txn(txn).map_err(PipelineErrors::parse)?;
+        let ixs = build_instructions(txn, Self::ID)?;
 
         // Members share one server filter, so skip each one whose own filter rejects the transaction.
         let skip: SmallVec<[bool; 8]> = self
@@ -84,27 +84,15 @@ impl InstructionPipeline {
                     continue;
                 }
 
-                let res = pipe.handle(insn).await;
+                let res = pipe.handle_reporting_filtered(insn).await;
 
                 #[cfg(feature = "prometheus")]
                 metrics::increment_processed_updates(&res, metrics::UpdateType::Instruction);
 
                 match res {
-                    Ok(()) => (),
+                    Ok(_) => (),
                     Err(PipelineErrors::AlreadyHandled(h)) => h.as_unit(),
-                    Err(e) => {
-                        let handled = e.handle::<InstructionUpdate>(&pipe.id());
-
-                        if err.is_some() {
-                            tracing::warn!(
-                                pipeline = %pipe.id(),
-                                "replacing a previous unreported pipeline error; \
-                                 the earlier failure is being dropped"
-                            );
-                        }
-
-                        err = Some(handled);
-                    },
+                    Err(e) => err = Some(e.handle::<InstructionUpdate>(&pipe.id())),
                 }
             }
         }
@@ -115,6 +103,22 @@ impl InstructionPipeline {
             Ok(())
         }
     }
+}
+
+/// Builds the instruction tree. A failure counts as an instruction parsing
+/// error and is logged here, so callers return it as already handled.
+fn build_instructions(
+    txn: &TransactionUpdate,
+    id: &str,
+) -> Result<Vec<InstructionUpdate>, PipelineErrors> {
+    InstructionUpdate::build_from_txn(txn).map_err(|e| {
+        let err = PipelineErrors::parse(e);
+
+        #[cfg(feature = "prometheus")]
+        metrics::increment_failed(&err, metrics::UpdateType::Instruction);
+
+        PipelineErrors::AlreadyHandled(err.handle::<TransactionUpdate>(id))
+    })
 }
 
 impl ParserId for InstructionPipeline {
@@ -134,6 +138,20 @@ impl DynPipeline<TransactionUpdate> for InstructionPipeline {
     ) -> std::pin::Pin<Box<dyn futures_util::Future<Output = Result<(), PipelineErrors>> + Send + 'h>>
     {
         Box::pin(InstructionPipeline::handle(self, value))
+    }
+
+    // Instructions count inside `handle`; the transaction has no parser to filter it.
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        value: &'h TransactionUpdate,
+    ) -> std::pin::Pin<
+        Box<dyn futures_util::Future<Output = Result<bool, PipelineErrors>> + Send + 'h>,
+    > {
+        Box::pin(async move {
+            InstructionPipeline::handle(self, value)
+                .await
+                .map(|()| true)
+        })
     }
 }
 
@@ -155,17 +173,17 @@ impl SingleInstructionPipeline {
     /// Returns an error if the inner pipeline fails.
     pub async fn handle(&self, txn: &TransactionUpdate) -> Result<(), PipelineErrors> {
         let mut err = None;
-        let ixs = InstructionUpdate::build_from_txn(txn).map_err(PipelineErrors::parse)?;
+        let ixs = build_instructions(txn, &self.0.id())?;
         let pipe = &self.0;
 
         for insn in ixs.iter().flat_map(|i| i.visit_all()) {
-            let res = pipe.handle(insn).await;
+            let res = pipe.handle_reporting_filtered(insn).await;
 
             #[cfg(feature = "prometheus")]
             metrics::increment_processed_updates(&res, metrics::UpdateType::Instruction);
 
             match res {
-                Ok(()) => (),
+                Ok(_) => (),
                 Err(PipelineErrors::AlreadyHandled(h)) => h.as_unit(),
                 Err(e) => err = Some(e.handle::<InstructionUpdate>(&pipe.id())),
             }
@@ -202,6 +220,20 @@ impl DynPipeline<TransactionUpdate> for SingleInstructionPipeline {
     ) -> std::pin::Pin<Box<dyn futures_util::Future<Output = Result<(), PipelineErrors>> + Send + 'h>>
     {
         Box::pin(SingleInstructionPipeline::handle(self, value))
+    }
+
+    // Instructions count inside `handle`; the transaction has no parser to filter it.
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        value: &'h TransactionUpdate,
+    ) -> std::pin::Pin<
+        Box<dyn futures_util::Future<Output = Result<bool, PipelineErrors>> + Send + 'h>,
+    > {
+        Box::pin(async move {
+            SingleInstructionPipeline::handle(self, value)
+                .await
+                .map(|()| true)
+        })
     }
 }
 
@@ -343,6 +375,23 @@ mod tests {
             1,
             "handler should still run for instructions after a parse failure"
         );
+    }
+
+    #[tokio::test]
+    async fn tree_build_failure_returns_already_handled() {
+        let mut txn = sample_transaction(vec![]);
+
+        txn.transaction.as_mut().unwrap().meta = None;
+
+        let pipeline: BoxPipeline<'static, InstructionUpdate> =
+            Box::new(Pipeline::new(FailFirstIxParser, [CountingHandler]));
+        let single = SingleInstructionPipeline::new(pipeline);
+
+        // Counted inside, so a pipeline registered with `.transaction()` does not count it again.
+        assert!(matches!(
+            single.handle(&txn).await,
+            Err(PipelineErrors::AlreadyHandled(_))
+        ));
     }
 
     static A_COUNT: AtomicUsize = AtomicUsize::new(0);
