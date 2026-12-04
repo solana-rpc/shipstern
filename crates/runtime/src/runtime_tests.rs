@@ -686,6 +686,7 @@ async fn test_dropping_try_run_async_cancels_the_source() {
     })
     .await
     .expect("the source future was not dropped within 5 s of the timeout");
+}
 
 /// Counts the unread-update warnings logged on the current thread.
 #[derive(Debug, Clone, Default)]
