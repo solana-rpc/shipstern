@@ -87,7 +87,7 @@ pub struct SetTransferFeeArgs {
 #[derive(Clone, PartialEq)]
 pub struct HarvestWithheldTokensToMintAccounts {
     pub mint: Pubkey,
-    pub mint_fee_acc_owner: Pubkey,
+    pub source_accounts: Vec<Pubkey>,
 }
 
 #[shipstern]
@@ -240,9 +240,12 @@ impl ExtensionInstructionParser for TransferFeeIx {
             SplTransferFeeInstruction::WithdrawWithheldTokensFromAccounts {
                 num_token_accounts,
             } => {
-                let n = num_token_accounts as usize;
+                check_min_accounts_req(accounts_len, 3)?;
 
-                check_min_accounts_req(accounts_len, 3 + n)?;
+                // Same split as Token-2022: the last num_token_accounts accounts are the sources.
+                let rest = &ix.accounts[3..];
+                let (signers, sources) =
+                    rest.split_at(rest.len().saturating_sub(num_token_accounts as usize));
 
                 oneof::Instruction::WithdrawWithheldTokensFromAccounts(
                     oneof::WithdrawWithheldTokensFromAccounts {
@@ -250,11 +253,11 @@ impl ExtensionInstructionParser for TransferFeeIx {
                             mint: crate::Pubkey::new(ix.accounts[0].0),
                             fee_recipient: crate::Pubkey::new(ix.accounts[1].0),
                             withdraw_withheld_authority: crate::Pubkey::new(ix.accounts[2].0),
-                            source_accounts: ix.accounts[3..(3 + n)]
+                            source_accounts: sources
                                 .iter()
                                 .map(|a| crate::Pubkey::new(a.0))
                                 .collect(),
-                            multisig_signers: ix.accounts[(3 + n)..]
+                            multisig_signers: signers
                                 .iter()
                                 .map(|a| crate::Pubkey::new(a.0))
                                 .collect(),
@@ -267,13 +270,17 @@ impl ExtensionInstructionParser for TransferFeeIx {
             },
 
             SplTransferFeeInstruction::HarvestWithheldTokensToMint => {
-                check_min_accounts_req(accounts_len, 2)?;
+                // Only the mint is required; the program accepts an empty source list.
+                check_min_accounts_req(accounts_len, 1)?;
 
                 oneof::Instruction::HarvestWithheldTokensToMint(
                     oneof::HarvestWithheldTokensToMint {
                         accounts: HarvestWithheldTokensToMintAccounts {
                             mint: crate::Pubkey::new(ix.accounts[0].0),
-                            mint_fee_acc_owner: crate::Pubkey::new(ix.accounts[1].0),
+                            source_accounts: ix.accounts[1..]
+                                .iter()
+                                .map(|a| crate::Pubkey::new(a.0))
+                                .collect(),
                         },
                     },
                 )

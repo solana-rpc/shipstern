@@ -110,6 +110,10 @@ pub trait SourceTrait: std::fmt::Debug + Send + Sync + 'static {
     /// ended. A failure returns `Err`, which stops the runtime with that
     /// error; see [`SourceExitStatus::Error`] for the one exception.
     ///
+    /// The runtime drops this future when
+    /// [`Runtime::try_run_async`](crate::Runtime::try_run_async) returns or its
+    /// future is dropped, so cleanup that must run belongs in a `Drop` guard.
+    ///
     /// # Errors
     /// Returns an error if the source cannot connect or fails mid-stream.
     async fn connect(&self, ctx: SourceContext) -> Result<SourceExitStatus, crate::Error>;
