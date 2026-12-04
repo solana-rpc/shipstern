@@ -16,6 +16,7 @@ use crate::types::{BankKey, CoordinatorError};
 
 /// A bank's place in the chain, from its BlockMeta.
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug, Hash))]
 struct Identity {
     parent_slot: Slot,
     blockhash: [u8; 32],
@@ -30,6 +31,7 @@ pub(crate) struct Forward {
 }
 
 #[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq, Hash))]
 pub(crate) struct Commitments {
     identities: BTreeMap<BankKey, Identity>,
     levels: BTreeMap<BankKey, CommitmentLevel>,
@@ -276,5 +278,356 @@ impl Commitments {
             }
             key = parent;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use stateright::{Checker, Model, Property};
+
+    use super::*;
+
+    const CHILD: BankKey = BankKey::new(2, 0);
+    const GRANDCHILD: BankKey = BankKey::new(3, 0);
+    const EVENTS: usize = 9;
+    const ALL_EVENTS: u16 = (1 << EVENTS) - 1;
+
+    /// Two banks at slot 1, a child at slot 2 that names one of them, the winner, by blockhash,
+    /// and a grandchild at slot 3. `before_stream` is fixed to slot 0, as if slot 1's
+    /// CreatedBank came first.
+    struct Fork;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Event {
+        BlockMeta(BankKey),
+        Status(BankKey, CommitmentLevel),
+    }
+
+    /// One forward: the bank, whether it is a finalize, and its parent slot.
+    type Sent = (BankKey, bool, Option<Slot>);
+
+    /// Orders that reach the same ledger, events and forwards merge into one state.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct State {
+        winner: BankKey,
+        /// Whether a status names its parent slot. The geyser field is optional.
+        status_parents: bool,
+        ledger: Commitments,
+        /// The events applied so far, as bits in the order of `State::events`.
+        seen: u16,
+        /// The forwards before the last `reconcile`.
+        sent: BTreeSet<Sent>,
+        /// What the last `reconcile` returned.
+        last: Vec<Sent>,
+        conflict: bool,
+    }
+
+    impl State {
+        fn loser(&self) -> BankKey { BankKey::new(1, 1 - self.winner.bank_id) }
+
+        fn events(&self) -> [Event; EVENTS] {
+            [
+                Event::BlockMeta(self.winner),
+                Event::BlockMeta(self.loser()),
+                Event::BlockMeta(CHILD),
+                Event::BlockMeta(GRANDCHILD),
+                Event::Status(self.winner, CommitmentLevel::Confirmed),
+                Event::Status(self.winner, CommitmentLevel::Finalized),
+                Event::Status(CHILD, CommitmentLevel::Confirmed),
+                Event::Status(CHILD, CommitmentLevel::Finalized),
+                Event::Status(GRANDCHILD, CommitmentLevel::Finalized),
+            ]
+        }
+
+        fn bit(&self, event: Event) -> u16 {
+            let index = self.events().iter().position(|&known| known == event);
+            1 << index.expect("every action is a model event")
+        }
+
+        fn has(&self, event: Event) -> bool { self.seen & self.bit(event) != 0 }
+
+        fn parent(&self, key: BankKey) -> BankKey {
+            match key {
+                GRANDCHILD => CHILD,
+                CHILD => self.winner,
+                _ => BankKey::first(0),
+            }
+        }
+
+        /// The bank and its ancestors after slot 0.
+        fn chain(&self, key: BankKey) -> Vec<BankKey> {
+            std::iter::successors(Some(key), |&bank| Some(self.parent(bank)))
+                .take_while(|bank| bank.slot > 0)
+                .collect()
+        }
+
+        /// The forwards before `last[index]`.
+        fn earlier(&self, index: usize) -> impl Iterator<Item = &Sent> {
+            self.sent.iter().chain(&self.last[..index])
+        }
+
+        fn all_sent(&self) -> impl Iterator<Item = &Sent> { self.earlier(self.last.len()) }
+    }
+
+    fn blockhash(key: BankKey) -> [u8; 32] { [(key.slot * 2 + key.bank_id) as u8; 32] }
+
+    fn meta(key: BankKey, parent: BankKey) -> BlockMetaEvInfo {
+        BlockMetaEvInfo {
+            slot: key.slot,
+            parent_slot: parent.slot,
+            entries_count: 0,
+            executed_transaction_count: 0,
+            blockhash: blockhash(key),
+            parent_blockhash: blockhash(parent),
+            block_time: 0,
+            bank_id: key.bank_id,
+        }
+    }
+
+    impl Model for Fork {
+        type Action = Event;
+        type State = State;
+
+        fn init_states(&self) -> Vec<State> {
+            let mut states = Vec::new();
+            for bank_id in [0, 1] {
+                for status_parents in [true, false] {
+                    states.push(State {
+                        winner: BankKey::new(1, bank_id),
+                        status_parents,
+                        ledger: Commitments::default(),
+                        seen: 0,
+                        sent: BTreeSet::new(),
+                        last: Vec::new(),
+                        conflict: false,
+                    });
+                }
+            }
+            states
+        }
+
+        fn actions(&self, state: &State, actions: &mut Vec<Event>) {
+            // The coordinator stops on a conflict, so no event follows it.
+            if state.conflict {
+                return;
+            }
+            actions.extend(
+                state
+                    .events()
+                    .into_iter()
+                    .filter(|&event| !state.has(event)),
+            );
+        }
+
+        fn next_state(&self, state: &State, event: Event) -> Option<State> {
+            let mut next = state.clone();
+            next.seen |= state.bit(event);
+            next.sent.extend(next.last.drain(..));
+
+            // The coordinator reconciles after each status and each BlockMeta the wrapper accepts.
+            let applied = match event {
+                Event::BlockMeta(key) => next.ledger.note_identity(&meta(key, state.parent(key))),
+                Event::Status(key, level) => {
+                    let parent_slot = state.status_parents.then_some(key.slot - 1);
+                    next.ledger.record(key, level, parent_slot).map(|_| ())
+                },
+            };
+            match applied.and_then(|()| next.ledger.reconcile(None, |slot| slot == 0, |_| false)) {
+                Ok(forwards) => {
+                    next.last = forwards
+                        .into_iter()
+                        .map(|forward| {
+                            let finalized = forward.status == SlotStatusKind::Finalized;
+                            (forward.key, finalized, forward.parent_slot)
+                        })
+                        .collect();
+                },
+                Err(_) => next.conflict = true,
+            }
+            Some(next)
+        }
+
+        fn properties(&self) -> Vec<Property<Self>> {
+            vec![
+                // `reconcile` returns only the commitments the block machine has not had yet.
+                Property::always(
+                    "each commitment is forwarded at most once",
+                    |_, state: &State| {
+                        state
+                            .last
+                            .iter()
+                            .enumerate()
+                            .all(|(index, &(key, finalized, _))| {
+                                state
+                                    .earlier(index)
+                                    .all(|sent| (sent.0, sent.1) != (key, finalized))
+                            })
+                    },
+                ),
+                // The block machine must pick each slot's bank before a finalize roots anything.
+                Property::always(
+                    "a finalize comes after the confirms of its bank and its ancestors",
+                    |_, state: &State| {
+                        state
+                            .last
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, sent)| sent.1)
+                            .all(|(index, sent)| {
+                                state.chain(sent.0).into_iter().all(|bank| {
+                                    state
+                                        .earlier(index)
+                                        .any(|&(key, finalized, _)| key == bank && !finalized)
+                                })
+                            })
+                    },
+                ),
+                // The block machine gets a finalize only once its whole ancestry is known.
+                Property::always(
+                    "a finalize waits for the BlockMeta of its bank and its ancestors",
+                    |_, state: &State| {
+                        state.last.iter().filter(|sent| sent.1).all(|sent| {
+                            state
+                                .chain(sent.0)
+                                .into_iter()
+                                .all(|bank| state.has(Event::BlockMeta(bank)))
+                        })
+                    },
+                ),
+                // A status names the parent of a bank whose BlockMeta has not come yet.
+                Property::always(
+                    "a forward names the parent slot once the ledger knows it",
+                    |_, state: &State| {
+                        state.last.iter().all(|&(key, _, parent_slot)| {
+                            let known = state.has(Event::BlockMeta(key)) || state.status_parents;
+                            parent_slot == known.then_some(key.slot - 1)
+                        })
+                    },
+                ),
+                // The child names the winner by blockhash, so the loser never commits.
+                Property::always("the loser is never committed", |_, state: &State| {
+                    !state.ledger.contains(state.loser())
+                }),
+                Property::always("consistent events raise no conflict", |_, state: &State| {
+                    !state.conflict
+                }),
+                Property::always(
+                    "after all events, all 6 commitments are forwarded",
+                    |_, state: &State| {
+                        if state.seen != ALL_EVENTS {
+                            return true;
+                        }
+                        let sent: BTreeSet<(BankKey, bool)> = state
+                            .all_sent()
+                            .map(|&(key, finalized, _)| (key, finalized))
+                            .collect();
+                        let banks = [state.winner, CHILD, GRANDCHILD];
+                        sent == banks
+                            .into_iter()
+                            .flat_map(|bank| [(bank, false), (bank, true)])
+                            .collect()
+                    },
+                ),
+                Property::sometimes("all events are applied", |_, state: &State| {
+                    state.seen == ALL_EVENTS
+                }),
+                Property::sometimes(
+                    "one call forwards a confirm and a finalize",
+                    |_, state: &State| {
+                        state.last.first().is_some_and(|sent| !sent.1)
+                            && state.last.last().is_some_and(|sent| sent.1)
+                    },
+                ),
+                Property::sometimes(
+                    "a finalize waits for a missing BlockMeta two slots back",
+                    |_, state: &State| {
+                        state.has(Event::Status(GRANDCHILD, CommitmentLevel::Finalized))
+                            && state.has(Event::Status(state.winner, CommitmentLevel::Confirmed))
+                            && state.has(Event::BlockMeta(GRANDCHILD))
+                            && state.has(Event::BlockMeta(CHILD))
+                            && !state.has(Event::BlockMeta(state.winner))
+                            && !state
+                                .all_sent()
+                                .any(|&(key, finalized, _)| key == GRANDCHILD && finalized)
+                    },
+                ),
+                Property::sometimes(
+                    "the child alone finalizes the winner",
+                    |_, state: &State| {
+                        !state.has(Event::Status(state.winner, CommitmentLevel::Finalized))
+                            && state
+                                .all_sent()
+                                .any(|&(key, finalized, _)| key == state.winner && finalized)
+                    },
+                ),
+                Property::sometimes(
+                    "the child is committed with only the loser's BlockMeta in",
+                    |_, state: &State| {
+                        state.ledger.contains(CHILD)
+                            && !state.ledger.contains(state.winner)
+                            && state.has(Event::BlockMeta(state.loser()))
+                            && state.has(Event::BlockMeta(CHILD))
+                            && !state.has(Event::BlockMeta(state.winner))
+                    },
+                ),
+                Property::sometimes(
+                    "a forward goes out before its bank's BlockMeta",
+                    |_, state: &State| {
+                        state
+                            .last
+                            .iter()
+                            .any(|&(key, ..)| !state.has(Event::BlockMeta(key)))
+                    },
+                ),
+            ]
+        }
+    }
+
+    /// On one fork, `reconcile` keeps its contract in every order of nine events.
+    #[test]
+    fn reconcile_keeps_its_contract_in_every_event_order() {
+        let checker = Fork.checker().spawn_bfs().join();
+        checker.assert_properties();
+    }
+
+    /// Inconsistent input, which the model leaves out. The child names a slot 1 bank with no
+    /// BlockMeta, so the call skips it. Then the sibling commits the other bank in that call.
+    #[test]
+    fn finalize_waits_when_a_sibling_commits_a_bank_the_child_does_not_name() {
+        let other = BankKey::new(1, 0);
+        let named = BankKey::new(1, 1);
+        let sibling = BankKey::new(2, 0);
+        let child = BankKey::new(3, 0);
+        let mut ledger = Commitments::default();
+        ledger
+            .note_identity(&meta(other, BankKey::first(0)))
+            .unwrap();
+        ledger.note_identity(&meta(sibling, other)).unwrap();
+        ledger.note_identity(&meta(child, named)).unwrap();
+        ledger
+            .record(sibling, CommitmentLevel::Confirmed, Some(1))
+            .unwrap();
+        ledger
+            .record(child, CommitmentLevel::Finalized, Some(1))
+            .unwrap();
+
+        // Either call can report the conflict, but no finalize goes out before it.
+        let reconcile =
+            |ledger: &mut Commitments| ledger.reconcile(None, |slot| slot == 0, |_| false);
+        let result = reconcile(&mut ledger).and_then(|forwards| {
+            assert!(forwards
+                .iter()
+                .all(|forward| forward.status != SlotStatusKind::Finalized));
+            reconcile(&mut ledger)
+        });
+        assert!(matches!(
+            result,
+            Err(CoordinatorError::ConflictingBlockIdentity {
+                slot: 3,
+                bank_id: 0
+            })
+        ));
     }
 }
