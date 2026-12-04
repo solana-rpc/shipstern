@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, PoisonError,
     },
     time::Duration,
@@ -19,6 +19,7 @@ use yellowstone_grpc_proto::{
 };
 
 use crate::{
+    builder::BuilderError,
     config::BufferConfig,
     handle,
     instruction::InstructionPipeline,
@@ -643,6 +644,49 @@ async fn test_source_runs_when_the_filter_update_handle_is_never_taken() {
     assert_server_hangup(runtime.try_run_async().await);
 }
 
+struct FlagOnDrop(Arc<AtomicBool>);
+
+impl Drop for FlagOnDrop {
+    fn drop(&mut self) { self.0.store(true, Ordering::SeqCst); }
+}
+
+#[derive(Debug)]
+struct MockPendingSource(Arc<AtomicBool>);
+
+#[async_trait]
+impl SourceTrait for MockPendingSource {
+    async fn connect(&self, _ctx: SourceContext) -> Result<SourceExitStatus, Error> {
+        let _flag = FlagOnDrop(Arc::clone(&self.0));
+
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn test_dropping_try_run_async_cancels_the_source() {
+    let source_dropped = Arc::new(AtomicBool::new(false));
+    let runtime = Runtime::builder()
+        .try_build_with(
+            MockPendingSource(Arc::clone(&source_dropped)),
+            default_buffer_config(),
+        )
+        .unwrap();
+
+    let timed_out = tokio::time::timeout(Duration::from_millis(100), runtime.try_run_async()).await;
+
+    assert!(
+        timed_out.is_err(),
+        "try_run_async returned, but the source never ends"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !source_dropped.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the source future was not dropped within 5 s of the timeout");
+
 /// Counts the unread-update warnings logged on the current thread.
 #[derive(Debug, Clone, Default)]
 struct UnreadWarnings(Arc<AtomicUsize>);
@@ -970,6 +1014,56 @@ impl Handler<BlockFooterUpdate, BlockFooterUpdate> for FooterHandler {
         FOOTERS_HANDLED.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SlotIdFooterParser;
+
+impl Parser for SlotIdFooterParser {
+    type Input = BlockFooterUpdate;
+    type Output = BlockFooterUpdate;
+
+    fn id(&self) -> Cow<'static, str> { TEST_SLOT_FILTER.into() }
+
+    fn prefilter(&self) -> Prefilter { Prefilter::builder().block_footers(false).build().unwrap() }
+
+    async fn parse(&self, value: &Self::Input) -> ParseResult<Self::Output> { Ok(value.clone()) }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FooterIdSlotParser;
+
+impl Parser for FooterIdSlotParser {
+    type Input = SlotUpdate;
+    type Output = SlotUpdate;
+
+    fn id(&self) -> Cow<'static, str> { TEST_FOOTER_FILTER.into() }
+
+    fn prefilter(&self) -> Prefilter { Prefilter::default() }
+
+    async fn parse(&self, value: &Self::Input) -> ParseResult<Self::Output> { Ok(value.clone()) }
+}
+
+#[test]
+fn test_parser_id_shared_across_pipeline_kinds_is_a_build_error() {
+    // Two IDs are shared, so the error must list both, not only the first one found.
+    let err = Runtime::builder()
+        .slot(Pipeline::new(SlowSlotParser, [SlowSlotHandler(
+            &UNCOUNTED_SLOTS,
+        )]))
+        .slot(Pipeline::new(FooterIdSlotParser, [SlowSlotHandler(
+            &UNCOUNTED_SLOTS,
+        )]))
+        .block_footer(Pipeline::new(SlotIdFooterParser, [FooterHandler]))
+        .block_footer(Pipeline::new(FooterParser, [FooterHandler]))
+        .try_build_with(MockStreamEndSource, default_buffer_config())
+        .unwrap_err();
+
+    assert!(
+        matches!(&err, BuilderError::ParserIdCollision(ids)
+            if ids.iter().eq([TEST_FOOTER_FILTER, TEST_SLOT_FILTER])),
+        "expected collisions on {TEST_FOOTER_FILTER} and {TEST_SLOT_FILTER}, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -1347,8 +1441,8 @@ impl<const PRE: u64, const POST: u64> SourceTrait for MockAbortAfterSource<PRE, 
         }
 
         // Keep the source alive briefly so the error surfaces via the buffer's
-        // `wait_for_stop` rather than this source's exit status. The source
-        // task is detached, so this does not delay the shutdown return.
+        // `wait_for_stop` rather than this source's exit status. The runtime
+        // does not wait for this task, so the sleep does not delay the return.
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         Ok(SourceExitStatus::StreamEnded)

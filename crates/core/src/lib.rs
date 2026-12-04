@@ -967,7 +967,7 @@ impl<const LEN: usize> serde::Serialize for KeyBytes<LEN> {
 impl<'de, const LEN: usize> serde::Deserialize<'de> for KeyBytes<LEN> {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let s = <&str>::deserialize(de)?;
+        let s = <String as serde::Deserialize>::deserialize(de)?;
         let v = bs58::decode(s).into_vec().map_err(D::Error::custom)?;
         let arr: [u8; LEN] = v.try_into().map_err(|v: Vec<u8>| {
             D::Error::custom(format!(
@@ -1972,6 +1972,23 @@ impl From<Filters> for SubscribeRequest {
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn pubkey_deserializes_from_owned_json_value() {
+        let key = Pubkey::new([7; 32]);
+        let value = serde_json::json!(key.to_string());
+
+        let parsed: Pubkey = serde_json::from_value(value).unwrap();
+
+        assert_eq!(parsed, key);
+    }
+
+    #[test]
+    fn pubkey_deserialize_rejects_wrong_length() {
+        let err = serde_json::from_value::<Pubkey>(serde_json::json!("11")).unwrap_err();
+
+        assert!(err.to_string().contains("expected 32 bytes"), "{err}");
+    }
 
     fn owned_by(marker: u8) -> Prefilter {
         Prefilter {

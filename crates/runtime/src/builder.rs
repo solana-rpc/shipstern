@@ -1,5 +1,5 @@
 //! Builder types for the Shipstern runtime and stream server.
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use shipstern_core::{
     instruction::InstructionUpdate, AccountUpdate, BlockFooterUpdate, BlockMetaUpdate, BlockUpdate,
@@ -43,6 +43,11 @@ pub enum BuilderError {
     /// Two block pipelines were registered with the same parser ID.
     #[error("ID collision detected among block pipelines")]
     BlockCollision,
+    /// Pipelines of different kinds were registered with the same parser ID.
+    /// The runtime keys its filter set by parser ID, so one pipeline's
+    /// prefilter would replace the other's. Holds every shared ID.
+    #[error("Parser IDs {0:?} are registered by pipelines of more than one kind")]
+    ParserIdCollision(BTreeSet<String>),
     /// A required field was missing from the builder.
     #[error("Missing field {0:?}")]
     MissingField(&'static str),
@@ -302,6 +307,11 @@ impl RuntimeBuilder {
 
         if pipelines.slot.len() != slot_len {
             return Err(BuilderError::SlotPipelineCollision);
+        }
+
+        let shared = pipelines.ids_shared_across_kinds();
+        if !shared.is_empty() {
+            return Err(BuilderError::ParserIdCollision(shared));
         }
 
         let (filter_updates_tx, filter_updates_rx) = watch::channel(pipelines.filters());
