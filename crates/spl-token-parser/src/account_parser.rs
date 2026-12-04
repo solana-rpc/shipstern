@@ -120,6 +120,7 @@ impl From<SplMultisig> for Multisig {
             signers: m
                 .signers
                 .iter()
+                .take(m.n as usize)
                 .map(|pk| Pubkey::new(pk.to_bytes()))
                 .collect(),
         }
@@ -193,5 +194,29 @@ mod tests {
         };
 
         assert_eq!(mint.decimals, 10);
+    }
+
+    #[test]
+    fn multisig_keeps_only_the_first_n_signers() {
+        use spl_token::solana_program::pubkey::Pubkey as SplPubkey;
+
+        use super::{Multisig, Pubkey, SplMultisig};
+
+        let mut signers = [SplPubkey::default(); 11];
+        signers[0] = SplPubkey::new_from_array([1; 32]);
+        signers[1] = SplPubkey::new_from_array([2; 32]);
+        signers[2] = SplPubkey::new_from_array([3; 32]);
+
+        let multisig = Multisig::from(SplMultisig {
+            m: 1,
+            n: 2,
+            is_initialized: true,
+            signers,
+        });
+
+        assert_eq!(multisig.signers, vec![
+            Pubkey::new([1; 32]),
+            Pubkey::new([2; 32])
+        ]);
     }
 }

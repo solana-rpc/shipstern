@@ -33,3 +33,7 @@ yellowstone-grpc-proto = { workspace = true }
 [features]
 default = []
 prometheus = ["dep:prometheus"]
+
+[[test]]
+name = "metrics"
+required-features = ["prometheus"]
