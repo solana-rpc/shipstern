@@ -1,7 +1,11 @@
 //! Helper types for bundling [Shipstern parsers](crate::shipstern_core::Parser) and
 //! handler callbacks.
 
-use std::{borrow::Cow, collections::HashMap, pin::Pin};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashMap, HashSet},
+    pin::Pin,
+};
 
 use futures_util::{Future, FutureExt, StreamExt};
 use shipstern_core::{
@@ -156,6 +160,12 @@ where
     /// # Errors
     /// If any of the related handlers executions errors, returns those errors
     pub async fn handle(&self, value: &P::Input) -> Result<(), PipelineErrors> {
+        self.handle_reporting_filtered(value).await.map(|_| ())
+    }
+
+    /// [`Self::handle`], reporting whether the handlers ran. `false` means the
+    /// parser filtered the value out, so nothing was handled.
+    async fn handle_reporting_filtered(&self, value: &P::Input) -> Result<bool, PipelineErrors> {
         let parsed = match self
             .0
             .parse(value)
@@ -163,7 +173,7 @@ where
             .await
         {
             Ok(p) => p,
-            Err(ParseError::Filtered) => return Ok(()),
+            Err(ParseError::Filtered) => return Ok(false),
             Err(ParseError::DiscriminatorNotFound(msg)) => {
                 return Err(PipelineErrors::Parse(msg.into()));
             },
@@ -184,7 +194,7 @@ where
             .await;
 
         if errs.is_empty() {
-            Ok(())
+            Ok(true)
         } else {
             Err(PipelineErrors::Handlers(errs))
         }
@@ -203,6 +213,15 @@ pub trait DynPipeline<T>: std::fmt::Debug + ParserId + GetPrefilter {
     /// A transaction filter that a bundle checks in the client. Bundled parsers share one
     /// server filter, so other members can bring transactions that this filter rejects.
     fn client_filter(&self) -> Option<&TransactionPrefilter> { None }
+
+    /// [`Self::handle`], returning `Ok(false)` when the parser filtered the
+    /// value out and no handler ran. The runtime calls this, not `handle`, and
+    /// counts only `Ok(true)` as successful. A wrapper must forward it.
+    #[doc(hidden)]
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        value: &'h T,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>>;
 }
 
 impl<T> DynPipeline<T> for std::convert::Infallible {
@@ -210,6 +229,13 @@ impl<T> DynPipeline<T> for std::convert::Infallible {
         &'h self,
         _: &'h T,
     ) -> Pin<Box<dyn Future<Output = Result<(), PipelineErrors>> + Send + 'h>> {
+        match *self {}
+    }
+
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        _: &'h T,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>> {
         match *self {}
     }
 }
@@ -227,6 +253,13 @@ where
         value: &'h P::Input,
     ) -> Pin<Box<dyn Future<Output = Result<(), PipelineErrors>> + Send + 'h>> {
         Box::pin(Pipeline::handle(self, value))
+    }
+
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        value: &'h P::Input,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>> {
+        Box::pin(Pipeline::handle_reporting_filtered(self, value))
     }
 }
 
@@ -252,6 +285,14 @@ impl<T> DynPipeline<T> for BoxPipeline<'_, T> {
     fn client_filter(&self) -> Option<&TransactionPrefilter> {
         <dyn DynPipeline<T>>::client_filter(&**self)
     }
+
+    #[inline]
+    fn handle_reporting_filtered<'h>(
+        &'h self,
+        value: &'h T,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, PipelineErrors>> + Send + 'h>> {
+        <dyn DynPipeline<T>>::handle_reporting_filtered(&**self, value)
+    }
 }
 
 #[derive(Debug)]
@@ -266,6 +307,23 @@ pub(crate) struct PipelineSets {
 }
 
 impl PipelineSets {
+    /// Every parser ID registered under more than one pipeline kind, sorted.
+    pub fn ids_shared_across_kinds(&self) -> BTreeSet<String> {
+        let mut seen = HashSet::new();
+
+        self.account
+            .ids()
+            .chain(self.transaction.ids())
+            .chain(self.instruction.ids())
+            .chain(self.block_meta.ids())
+            .chain(self.block_footer.ids())
+            .chain(self.block.ids())
+            .chain(self.slot.ids())
+            .filter(|id| !seen.insert(*id))
+            .cloned()
+            .collect()
+    }
+
     #[must_use]
     pub fn filters(&self) -> Filters {
         Filters::new(
@@ -296,6 +354,8 @@ impl<P> PipelineSet<P> {
 
     #[inline]
     pub fn insert(&mut self, key: String, value: P) -> Option<P> { self.0.insert(key, value) }
+
+    fn ids(&self) -> impl Iterator<Item = &String> { self.0.keys() }
 }
 
 impl<P: GetPrefilter> PipelineSet<P> {
@@ -352,13 +412,13 @@ where I::Item: AsRef<str> + Send + 'm
     {
         let _span = span.entered();
         futures_util::future::join_all(self.get_pipelines().map(move |(f, h)| {
-            h.handle(value)
+            h.handle_reporting_filtered(value)
                 .map(move |r| {
                     #[cfg(feature = "prometheus")]
                     metrics::increment_processed_updates(&r, update_type);
 
                     match r {
-                        Ok(()) => (),
+                        Ok(_) => (),
                         Err(v) => v.handle::<T>(f.as_ref()).as_unit(),
                     }
                 })

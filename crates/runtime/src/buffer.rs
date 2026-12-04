@@ -114,11 +114,13 @@ async fn run_job(pipelines: &PipelineSets, job: Job) {
                 update_type,
             );
 
+            // The pipeline counts each instruction itself. `Unknown` keeps its
+            // result out of the shipstern_transactions_* metrics.
             let instruction_fut = pipelines.instruction.get_handlers(&filters).run(
                 span,
                 &t,
                 #[cfg(feature = "prometheus")]
-                update_type,
+                metrics::UpdateType::Unknown,
             );
 
             futures_util::future::join_all([transaction_fut, instruction_fut])

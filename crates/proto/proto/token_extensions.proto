@@ -195,7 +195,7 @@ message SetTransferFeeArgs {
 
 message HarvestWithheldTokensToMintAccounts {
   shipstern.parser.token.PublicKey mint = 1;
-  shipstern.parser.token.PublicKey mint_fee_acc_owner = 2;
+  repeated shipstern.parser.token.PublicKey source_accounts = 2;
 }
 
 message TransferFeeIx {
@@ -416,18 +416,23 @@ message DepositAccounts {
 message WithdrawAccounts {
   shipstern.parser.token.PublicKey source_account = 1;
   shipstern.parser.token.PublicKey mint = 2;
-  shipstern.parser.token.PublicKey destination = 3;
+  optional shipstern.parser.token.PublicKey instructions_sysvar = 3;
   shipstern.parser.token.PublicKey owner = 4;
   repeated shipstern.parser.token.PublicKey multisig_signers = 5;
+  optional shipstern.parser.token.PublicKey equality_context = 6;
+  optional shipstern.parser.token.PublicKey range_context = 7;
 }
 
 message ConfidentialTransferAccounts {
   shipstern.parser.token.PublicKey source_account = 1;
   shipstern.parser.token.PublicKey mint = 2;
   shipstern.parser.token.PublicKey destination = 3;
-  shipstern.parser.token.PublicKey context_account = 4;
+  optional shipstern.parser.token.PublicKey instructions_sysvar = 4;
   shipstern.parser.token.PublicKey owner = 5;
   repeated shipstern.parser.token.PublicKey multisig_signers = 6;
+  optional shipstern.parser.token.PublicKey equality_context = 7;
+  optional shipstern.parser.token.PublicKey ciphertext_validity_context = 8;
+  optional shipstern.parser.token.PublicKey range_context = 9;
 }
 
 message ApplyPendingBalanceAccounts {
@@ -452,6 +457,8 @@ message ConfigureAccountWithRegistryAccounts {
   shipstern.parser.token.PublicKey account = 1;
   shipstern.parser.token.PublicKey mint = 2;
   shipstern.parser.token.PublicKey registry = 3;
+  optional shipstern.parser.token.PublicKey payer = 4;
+  optional shipstern.parser.token.PublicKey system_program = 5;
 }
 
 message ConfidentialTransferIx {
@@ -555,7 +562,7 @@ message EnableHarvestToMintAccounts {
 }
 
 message DisableHarvestToMintAccounts {
-  shipstern.parser.token.PublicKey account = 1;
+  shipstern.parser.token.PublicKey mint = 1;
   shipstern.parser.token.PublicKey confidential_transfer_fee_authority = 2;
   repeated shipstern.parser.token.PublicKey multisig_signers = 3;
 }
