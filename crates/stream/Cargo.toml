@@ -32,6 +32,9 @@ shipstern = { workspace = true }
 shipstern-yellowstone-grpc-source = { workspace = true }
 shipstern-proto = { workspace = true, features = ["stream"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "time"] }
+
 [features]
 default = []
 prometheus = ["dep:prometheus", "shipstern/prometheus"]
