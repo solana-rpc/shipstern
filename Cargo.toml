@@ -36,7 +36,6 @@ futures-util = "^0.3.31"
 num-derive = "^0.4.0"
 num-traits = "^0.2.0"
 opentelemetry = "^0.24.0"
-pin-project-lite = "^0.2.0"
 prettyplease = "^0.2"
 proc-macro2 = "^1"
 prometheus = "^0.14.0"
@@ -102,6 +101,7 @@ zstd = "^0.13.0"
 bytemuck = "^1"
 wincode = "0.6"
 tokio-util = "0.7"
+tokio-stream = { version = "0.1", default-features = false, features = ["sync"] }
 jetstreamer-firehose = { git = "https://github.com/vaultic-win/jetstreamer", rev = "e522a67edd06f770e45afa6889c8283d42103721" }
 warp = "0.3"
 
