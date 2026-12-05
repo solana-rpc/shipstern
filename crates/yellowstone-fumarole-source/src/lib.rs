@@ -53,16 +53,22 @@ impl From<ShipsternCompressionEncoding> for CompressionEncoding {
 #[serde(rename_all = "kebab-case")]
 pub struct FumaroleConfig {
     /// The endpoint of the Yellowstone Fumarole server.
+    #[arg(long, env)]
     pub endpoint: String,
     /// The token to use for authentication.
+    #[arg(long, env, hide_env_values = true)]
     pub x_token: Option<String>,
     /// Name of the persistent subscriber to use
+    #[arg(long, env)]
     pub subscriber_name: String,
     /// Slot commitment level. Unset gives processed.
+    #[arg(long, env)]
     pub commitment_level: Option<CommitmentLevel>,
     /// max incoming decoded message size in bytes
+    #[arg(long, env)]
     pub max_decoding_message_size: Option<usize>,
     /// accepted compression encoding
+    #[arg(long, env)]
     pub accept_compression: Option<ShipsternCompressionEncoding>,
 }
 
@@ -257,5 +263,33 @@ mod tests {
 
         assert!(!printed.contains("secret-token"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// Each field must be a flag. clap rejects a required positional after an optional one.
+    #[test]
+    fn a_cli_can_flatten_the_config() {
+        use clap::CommandFactory;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            config: FumaroleConfig,
+        }
+
+        Cli::command().debug_assert();
+    }
+
+    /// The help text shows the env var name for the token, never its value.
+    #[test]
+    fn help_hides_the_token_value() {
+        use clap::Args;
+
+        let command = FumaroleConfig::augment_args(clap::Command::new("test"));
+        let token = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "x_token")
+            .expect("the config has an x_token argument");
+
+        assert!(token.is_hide_env_values_set());
     }
 }
