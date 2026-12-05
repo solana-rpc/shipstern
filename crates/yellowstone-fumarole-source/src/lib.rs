@@ -49,7 +49,7 @@ impl From<ShipsternCompressionEncoding> for CompressionEncoding {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, clap::Args)]
+#[derive(Clone, Default, serde::Deserialize, clap::Args)]
 #[serde(rename_all = "kebab-case")]
 pub struct FumaroleConfig {
     /// The endpoint of the Yellowstone Fumarole server.
@@ -64,6 +64,30 @@ pub struct FumaroleConfig {
     pub max_decoding_message_size: Option<usize>,
     /// accepted compression encoding
     pub accept_compression: Option<ShipsternCompressionEncoding>,
+}
+
+// Written by hand so a `{config:?}` never prints the token.
+impl std::fmt::Debug for FumaroleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No `..`, so a new field does not compile until it is listed here.
+        let Self {
+            endpoint,
+            x_token,
+            subscriber_name,
+            commitment_level,
+            max_decoding_message_size,
+            accept_compression,
+        } = self;
+
+        f.debug_struct("FumaroleConfig")
+            .field("endpoint", endpoint)
+            .field("x_token", &x_token.as_ref().map(|_| "<redacted>"))
+            .field("subscriber_name", subscriber_name)
+            .field("commitment_level", commitment_level)
+            .field("max_decoding_message_size", max_decoding_message_size)
+            .field("accept_compression", accept_compression)
+            .finish()
+    }
 }
 
 // fumarole-client 0.9 has no Default, so the struct literal must set the window fields it ignores.
@@ -219,5 +243,19 @@ mod tests {
             assert!(err.is::<yellowstone_fumarole_client::ConnectError>());
             assert!(rx.try_recv().is_err());
         });
+    }
+
+    /// `{config:?}` shows that a token is set, never its value.
+    #[test]
+    fn debug_hides_the_token() {
+        let config = FumaroleConfig {
+            x_token: Some("secret-token".to_string()),
+            ..FumaroleConfig::default()
+        };
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("secret-token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
     }
 }
