@@ -15,13 +15,9 @@ use shipstern::{
 use shipstern_core::CommitmentLevel;
 use shipstern_yellowstone_grpc_source::YellowstoneGrpcConfig;
 use tokio::sync::mpsc::Sender;
-use yellowstone_grpc_client::GeyserGrpcClient;
-use yellowstone_grpc_proto::{
-    geyser::{
-        subscribe_update::UpdateOneof, SlotStatus, SubscribeRequest,
-        SubscribeRequestFilterBlocksMeta, SubscribeRequestFilterEntry, SubscribeUpdate,
-    },
-    tonic::transport::ClientTlsConfig,
+use yellowstone_grpc_proto::geyser::{
+    subscribe_update::UpdateOneof, SlotStatus, SubscribeRequest, SubscribeRequestFilterBlocksMeta,
+    SubscribeRequestFilterEntry, SubscribeUpdate,
 };
 
 use crate::{fixtures::FixtureWriter, types::CoordinatorInput};
@@ -29,12 +25,6 @@ use crate::{fixtures::FixtureWriter, types::CoordinatorInput};
 const DEFAULT_STREAM_IDLE_WARN_SECS: u64 = 0;
 
 const fn default_stream_idle_warn_secs() -> u64 { DEFAULT_STREAM_IDLE_WARN_SECS }
-
-/// Same HTTP/2 keepalive as `YellowstoneGrpcSource`: ping after 10 idle
-/// seconds, close after 10 more. A half-open connection sends no error, so
-/// without a ping the stream waits forever.
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Post Alpenglow validation for bank IDs in updates.
 /// The coordinator keys records by bank, so the source stops when the server sends no bank
@@ -172,18 +162,7 @@ impl SourceTrait for CoordinatorSource {
             .source_label
             .as_deref()
             .unwrap_or("CoordinatorSource");
-        let timeout = Duration::from_secs(config.timeout);
-
-        let builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
-            .x_token(config.x_token.clone())?
-            .max_decoding_message_size(config.max_decoding_message_size.unwrap_or(usize::MAX))
-            .accept_compressed(config.accept_compression.unwrap_or_default().into())
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-            .keep_alive_while_idle(true)
-            .tls_config(ClientTlsConfig::new().with_native_roots())?;
+        let builder = config.client_builder()?;
 
         // Neither reconnect mode fits. Slot resume needs confirmed or finalized, but the
         // coordinator runs at processed where a slot can have several banks. The client's

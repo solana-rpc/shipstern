@@ -15,7 +15,8 @@ use tokio::{
     time::Instant,
 };
 use yellowstone_grpc_client::{
-    Backoff, GeyserGrpcClient, ReconnectConfig, ReconnectEvent, SubscribeRequestSink,
+    Backoff, GeyserGrpcBuilder, GeyserGrpcBuilderError, GeyserGrpcClient, ReconnectConfig,
+    ReconnectEvent, SubscribeRequestSink,
 };
 use yellowstone_grpc_proto::{
     geyser::{subscribe_update::UpdateOneof, SubscribeRequest, SubscribeUpdate},
@@ -191,6 +192,28 @@ impl YellowstoneGrpcConfig {
             .map(|backoff| ReconnectConfig::default().with_backoff(backoff))
     }
 
+    ///
+    /// A client builder with this config's endpoint, token, limits, timeouts, TLS and
+    /// HTTP/2 keepalive.
+    ///
+    /// # Errors
+    /// This function returns an error if the endpoint, the token or the TLS config is invalid.
+    ///
+    pub fn client_builder(&self) -> Result<GeyserGrpcBuilder, GeyserGrpcBuilderError> {
+        let timeout = Duration::from_secs(self.timeout);
+
+        GeyserGrpcClient::build_from_shared(self.endpoint.clone())?
+            .x_token(self.x_token.clone())?
+            .max_decoding_message_size(self.max_decoding_message_size.unwrap_or(usize::MAX))
+            .accept_compressed(self.accept_compression.unwrap_or_default().into())
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .tls_config(ClientTlsConfig::new().with_native_roots())
+    }
+
     /// The retry budget and delays both reconnect modes use. `None` when auto-reconnect
     /// is off or the budget is zero.
     pub fn backoff(&self) -> Option<Backoff> {
@@ -359,17 +382,7 @@ async fn open_stream(
     mode: ReconnectMode,
     request: SubscribeRequest,
 ) -> Result<(SubscribeRequestSink, UpdateStream), ShipsternError> {
-    let timeout = Duration::from_secs(config.timeout);
-    let mut builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
-        .x_token(config.x_token.clone())?
-        .max_decoding_message_size(config.max_decoding_message_size.unwrap_or(usize::MAX))
-        .accept_compressed(config.accept_compression.unwrap_or_default().into())
-        .connect_timeout(timeout)
-        .timeout(timeout)
-        .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true)
-        .tls_config(ClientTlsConfig::new().with_native_roots())?;
+    let mut builder = config.client_builder()?;
 
     if mode == ReconnectMode::BankReplay
         && let Some(reconnect_config) = config.reconnect_config()
