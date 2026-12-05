@@ -289,6 +289,7 @@ mod tests {
 
     use super::*;
 
+    const PARENT: BankKey = BankKey::first(0);
     const CHILD: BankKey = BankKey::new(2, 0);
     const GRANDCHILD: BankKey = BankKey::new(3, 0);
     const EVENTS: usize = 9;
@@ -352,7 +353,7 @@ mod tests {
             match key {
                 GRANDCHILD => CHILD,
                 CHILD => self.winner,
-                _ => BankKey::first(0),
+                _ => PARENT,
             }
         }
 
@@ -464,6 +465,22 @@ mod tests {
                                     .earlier(index)
                                     .all(|sent| (sent.0, sent.1) != (key, finalized))
                             })
+                    },
+                ),
+                // A bank gets its level from its own status or from a descendant's status.
+                Property::always(
+                    "a forward has a status at its level on its bank or a descendant",
+                    |_, state: &State| {
+                        state.last.iter().all(|&(key, finalized, _)| {
+                            state.events().into_iter().any(|event| match event {
+                                Event::Status(bank, level) => {
+                                    state.has(event)
+                                        && state.chain(bank).contains(&key)
+                                        && (!finalized || level == CommitmentLevel::Finalized)
+                                },
+                                Event::BlockMeta(_) => false,
+                            })
+                        })
                     },
                 ),
                 // The block machine must pick each slot's bank before a finalize roots anything.
