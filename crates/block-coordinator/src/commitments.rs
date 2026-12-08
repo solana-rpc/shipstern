@@ -647,4 +647,43 @@ mod tests {
             })
         ));
     }
+
+    #[test]
+    fn duplicate_blockhash_waits_for_invalidation_before_committing_parent() {
+        let bank_a = BankKey::new(1, 0);
+        let bank_b = BankKey::new(1, 1);
+        let child = BankKey::new(2, 0);
+        let shared_hash = [0xaa; 32];
+
+        let mut meta_a = meta(bank_a, BankKey::first(0));
+        meta_a.blockhash = shared_hash;
+        let mut meta_b = meta(bank_b, BankKey::first(0));
+        meta_b.blockhash = shared_hash;
+        let mut meta_child = meta(child, bank_a);
+        meta_child.parent_blockhash = shared_hash;
+
+        let mut ledger = Commitments::default();
+        ledger.note_identity(&meta_a).unwrap();
+        ledger.note_identity(&meta_b).unwrap();
+        ledger.note_identity(&meta_child).unwrap();
+        ledger
+            .record(child, CommitmentLevel::Confirmed, Some(1))
+            .unwrap();
+
+        // Both candidates are live: neither may be committed.
+        let forwards = ledger.reconcile(None, |slot| slot == 0, |_| false).unwrap();
+        assert!(!ledger.contains(bank_a) && !ledger.contains(bank_b));
+        assert_eq!(forwards.len(), 1);
+        assert_eq!(forwards[0].key, child);
+
+        // Once bank_a is invalidated, bank_b is the unique live match and gets committed.
+        let forwards = ledger
+            .reconcile(None, |slot| slot == 0, |key| key == bank_a)
+            .unwrap();
+        assert!(!ledger.contains(bank_a));
+        assert!(ledger.contains(bank_b));
+        assert!(forwards
+            .iter()
+            .any(|f| f.key == bank_b && f.status == SlotStatusKind::Confirmed));
+    }
 }
