@@ -501,7 +501,8 @@ mod tests {
                             })
                     },
                 ),
-                // The block machine gets a finalize only once its whole ancestry is known.
+                // Block machine 0.11 finalizes the ancestors too, each by the sole bank it has
+                // seen, which can be a loser.
                 Property::always(
                     "a finalize waits for the BlockMeta of its bank and its ancestors",
                     |_, state: &State| {
@@ -602,7 +603,6 @@ mod tests {
         }
     }
 
-    /// On one fork, `reconcile` keeps its contract in every order of nine events.
     #[test]
     fn reconcile_keeps_its_contract_in_every_event_order() {
         let checker = Fork.checker().spawn_bfs().join();
@@ -618,9 +618,7 @@ mod tests {
         let sibling = BankKey::new(2, 0);
         let child = BankKey::new(3, 0);
         let mut ledger = Commitments::default();
-        ledger
-            .note_identity(&meta(other, BankKey::first(0)))
-            .unwrap();
+        ledger.note_identity(&meta(other, PARENT)).unwrap();
         ledger.note_identity(&meta(sibling, other)).unwrap();
         ledger.note_identity(&meta(child, named)).unwrap();
         ledger
@@ -630,7 +628,7 @@ mod tests {
             .record(child, CommitmentLevel::Finalized, Some(1))
             .unwrap();
 
-        // Either call can report the conflict, but no finalize goes out before it.
+        // The second call reports the conflict, and no finalize goes out before it.
         let reconcile =
             |ledger: &mut Commitments| ledger.reconcile(None, |slot| slot == 0, |_| false);
         let result = reconcile(&mut ledger).and_then(|forwards| {
@@ -655,9 +653,9 @@ mod tests {
         let child = BankKey::new(2, 0);
         let shared_hash = [0xaa; 32];
 
-        let mut meta_a = meta(bank_a, BankKey::first(0));
+        let mut meta_a = meta(bank_a, PARENT);
         meta_a.blockhash = shared_hash;
-        let mut meta_b = meta(bank_b, BankKey::first(0));
+        let mut meta_b = meta(bank_b, PARENT);
         meta_b.blockhash = shared_hash;
         let mut meta_child = meta(child, bank_a);
         meta_child.parent_blockhash = shared_hash;
@@ -707,5 +705,32 @@ mod tests {
                 .any(|f| f.key == child && f.status == SlotStatusKind::Finalized),
             "expected child finalize once parent_slot <= frontier",
         );
+    }
+
+    /// The model test passes even when the ancestry walk stops after one parent.
+    #[test]
+    fn one_reconcile_commits_the_whole_named_ancestry() {
+        let winner = BankKey::new(1, 0);
+        let mut ledger = Commitments::default();
+        ledger.note_identity(&meta(winner, PARENT)).unwrap();
+        ledger.note_identity(&meta(CHILD, winner)).unwrap();
+        ledger.note_identity(&meta(GRANDCHILD, CHILD)).unwrap();
+        ledger
+            .record(GRANDCHILD, CommitmentLevel::Finalized, None)
+            .unwrap();
+
+        // A confirm and a finalize each for the winner, CHILD and GRANDCHILD.
+        let forwards = ledger.reconcile(None, |slot| slot == 0, |_| false).unwrap();
+        assert_eq!(forwards.len(), 6);
+    }
+
+    #[test]
+    fn unflushed_skips_an_invalidated_bank() {
+        let mut ledger = Commitments::default();
+        ledger
+            .note_identity(&meta(BankKey::new(5, 0), PARENT))
+            .unwrap();
+
+        assert_eq!(ledger.unflushed(None, |_| true), (0, None));
     }
 }
