@@ -686,4 +686,26 @@ mod tests {
             .iter()
             .any(|f| f.key == bank_b && f.status == SlotStatusKind::Confirmed));
     }
+
+    #[test]
+    fn finalize_stops_ancestry_walk_at_flush_frontier() {
+        let parent = BankKey::new(1, 0);
+        let child = BankKey::new(2, 0);
+        let mut ledger = Commitments::default();
+        ledger.note_identity(&meta(child, parent)).unwrap();
+        ledger
+            .record(child, CommitmentLevel::Finalized, Some(1))
+            .unwrap();
+
+        let forwards = ledger
+            .reconcile(Some(1), |slot| slot == 0, |_| false)
+            .unwrap();
+
+        assert!(
+            forwards
+                .iter()
+                .any(|f| f.key == child && f.status == SlotStatusKind::Finalized),
+            "expected child finalize once parent_slot <= frontier",
+        );
+    }
 }
