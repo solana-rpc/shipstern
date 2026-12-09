@@ -101,9 +101,8 @@ Naming an individual instruction parser is refused as unknown, and widening
 there widens the whole bundle. `handle.filters().parser_ids()` reports the keys
 that exist. Only the newest set matters: two updates in quick
 succession may reach the source as the second alone, and a set the sink rejects
-is dropped with a warning while `filters()` still reports it. A stream with a
-live `RuntimeHandle` does not reconnect, because the client cannot replay a
-changed request.
+is dropped with a warning while `filters()` still reports it. A processed stream
+with a live `RuntimeHandle` does not reconnect.
 
 The server applies the new set promptly once it has it, but two different lags
 sit in front of that. The source awaits the runtime buffer inside the same
@@ -180,24 +179,20 @@ it. A `from_slot` and a `RuntimeHandle` are both fine here.
   retry.
 - Repeats can still come, so handlers must accept them.
 
-**Processed: the client replays banks.** A slot can have several banks at
-processed, so only the client's bank replay can retract the one that was cut
-off. It takes only a processed stream with no `from_slot` and no
-`RuntimeHandle`, because it cannot verify a changed request. The server must
-send bank IDs (yellowstone-grpc proto 13 or newer):
-
-- An account update with no `bank_id` ends the run with `FailedPrecondition`.
-- During a reconnect, a finalized slot with no `bank_id` ends the run with
-  `FailedPrecondition`.
+**Processed: the client replays from the last confirmed slot.** The source uses
+it only for a processed stream with no `from_slot` and no `RuntimeHandle`.
 
 The client adds its own `blocks_meta` and `slots` filters. A server that allows
 one filter of a kind refuses a run that also has a block-meta or slot pipeline.
-Set `auto-reconnect = false` for such a server, and for a server on
-yellowstone-grpc proto 12.7 or older.
+Set `auto-reconnect = false` for such a server.
 
-A replay repeats the bank that was cut off, so handlers can see its updates
-twice. On a Yellowstone server older than 16.1.2, the bank in progress when the
-client subscribes again can also lose its first updates, with no error
+A replay sends every bank from the last confirmed slot again, so handlers can
+see updates twice. A replayed bank can have fewer account updates than the same
+bank sent live. Handlers can then miss earlier writes, but the final state is
+the same. A loss before the first confirmed slot ends the run, since a resume
+from the tip would skip updates. On a Yellowstone server older than 16.1.2, the
+bank in progress when the client subscribes again can also lose its first
+updates, with no error
 ([rpcpool/yellowstone-grpc#915](https://github.com/rpcpool/yellowstone-grpc/pull/915)).
 A processed stream with a `from_slot` or a `RuntimeHandle` does not reconnect,
 so run it under a supervisor that restarts it.

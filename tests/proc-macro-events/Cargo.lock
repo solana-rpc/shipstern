@@ -7997,11 +7997,10 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-grpc-client"
-version = "15.0.0"
+version = "17.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14d2f909d0f39eff9f03fca11c60115660defcf85c3eee5511ebb13c0ebc91d4"
+checksum = "43ced826981137d483a05ad37e9a0aeb98c8dd38d8ba0e1eb6f74c3eabc87fb2"
 dependencies = [
- "arc-swap",
  "bytes",
  "futures",
  "hyper",
