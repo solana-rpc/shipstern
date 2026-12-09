@@ -107,7 +107,7 @@ warp = "0.3"
 
 yellowstone-block-machine = { version = "0.11.0" }
 yellowstone-fumarole-client = "0.9.0"
-yellowstone-grpc-client = { version = "15.0.0" }
+yellowstone-grpc-client = { version = "17.0.0" }
 # Patch updates only: a new proto minor adds fields, which breaks struct literals here (0.8.0
 # broke on 12.7).
 yellowstone-grpc-proto = { version = "~14.0.1", default-features = false }

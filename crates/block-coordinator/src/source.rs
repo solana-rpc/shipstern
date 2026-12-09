@@ -178,7 +178,7 @@ impl SourceTrait for CoordinatorSource {
 
         // Neither reconnect mode fits. Slot resume needs confirmed or finalized, but the
         // coordinator runs at processed where a slot can have several banks. The client's
-        // bank replay rejects a from_slot and re-sends banks the coordinator already froze.
+        // reconnect re-sends banks the coordinator already froze.
         if config.auto_reconnect {
             tracing::info!(
                 source_label,
