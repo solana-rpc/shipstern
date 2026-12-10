@@ -856,6 +856,140 @@ mod tests {
     #[should_panic(expected = "base58 text of a 32-byte key")]
     fn program_data_rejects_text_that_is_not_a_key() { let _ = program_data(&[], "not a key"); }
 
+    /// Every log of up to 6 lines whose frames belong to the target or to an id one char off,
+    /// with data or `Program log:` spoof lines, and a `Log truncated` at each cut.
+    #[test]
+    fn program_data_returns_the_target_frame_payloads_on_every_small_log() {
+        const MAX_LINES: usize = 6;
+
+        #[derive(Default)]
+        struct Logs {
+            /// The target first, then two ids one char off.
+            ids: [String; 3],
+            lines: Vec<String>,
+            /// The payload of a data line that a target frame wrote.
+            want: Vec<Option<String>>,
+            frames: Vec<usize>,
+            runs: usize,
+            non_empty: usize,
+        }
+
+        impl Logs {
+            fn push(&mut self, line: String, want: Option<String>) {
+                self.lines.push(line);
+                self.want.push(want);
+            }
+
+            fn pop(&mut self) {
+                self.lines.pop();
+                self.want.pop();
+            }
+
+            fn walk(&mut self) {
+                let (used, open) = (self.lines.len(), self.frames.len());
+
+                if open == 0 && used > 0 {
+                    self.check();
+                }
+
+                // Leave room for the close line of every open frame.
+                if used + open + 2 <= MAX_LINES {
+                    for id in 0..self.ids.len() {
+                        self.push(
+                            format!("Program {} invoke [{}]", self.ids[id], open + 1),
+                            None,
+                        );
+                        self.frames.push(id);
+                        self.walk();
+                        self.frames.pop();
+                        self.pop();
+                    }
+                }
+
+                let Some(&top) = self.frames.last() else {
+                    return;
+                };
+
+                if used + open < MAX_LINES {
+                    for payload in [format!("p{used}"), format!("p{used} AQ==")] {
+                        let want = (top == 0).then(|| payload.clone());
+
+                        self.push(format!("Program data: {payload}"), want);
+                        self.walk();
+                        self.pop();
+                    }
+
+                    for spoof in ["Program log: invoke [2]", "Program log: success"] {
+                        self.push(spoof.to_owned(), None);
+                        self.walk();
+                        self.pop();
+                    }
+                }
+
+                self.frames.pop();
+
+                for close in ["success", "failed: custom program error: 0x1"] {
+                    self.push(format!("Program {} {close}", self.ids[top]), None);
+                    self.walk();
+                    self.pop();
+                }
+
+                self.frames.push(top);
+            }
+
+            /// No marker, then a marker at each cut followed by nothing, the rest, or one later
+            /// line: Agave keeps a later line that still fits.
+            fn check(&mut self) {
+                let (n, all) = (self.lines.len(), self.lines.clone());
+
+                self.run(&all, n);
+
+                for cut in 0..=n {
+                    let mut tails = vec![vec![], (cut..n).collect::<Vec<_>>()];
+                    tails.extend((cut..n).map(|later| vec![later]));
+
+                    for tail in tails {
+                        let mut logs = self.lines[..cut].to_vec();
+
+                        logs.push("Log truncated".to_owned());
+                        logs.extend(tail.iter().map(|&at| self.lines[at].clone()));
+                        self.run(&logs, cut);
+                    }
+                }
+            }
+
+            fn run(&mut self, logs: &[String], cut: usize) {
+                let want: Vec<&str> = self.want[..cut]
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+
+                self.runs += 1;
+                self.non_empty += usize::from(!want.is_empty());
+
+                assert_eq!(program_data(logs, &self.ids[0]), want, "{logs:#?}");
+            }
+        }
+
+        let target = KeyBytes::<32>::new([1; 32]).to_string();
+        let ids = [
+            target.clone(),
+            target[..target.len() - 1].to_owned(),
+            format!("{target}1"),
+        ];
+
+        let mut logs = Logs {
+            ids,
+            ..Logs::default()
+        };
+        logs.walk();
+
+        // A generator change that drops shapes fails here.
+        assert_eq!(logs.runs, 315_660);
+        assert!(logs.non_empty > 0);
+    }
+
     /// Agave writes `Log truncated` once per transaction. Here an earlier instruction holds it,
     /// so the logs of the target have no marker.
     #[test]
