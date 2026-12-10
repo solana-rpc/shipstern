@@ -83,7 +83,9 @@ pub fn event_parser(
         ///
         /// Resolve events from this program's own `Program data:` log lines. Lines
         /// matching no discriminator are skipped, and nested CPI lines from other
-        /// programs are ignored even when their discriminators collide.
+        /// programs are ignored even when their discriminators collide. Lines after the
+        /// first `Log truncated` line are skipped, so pass logs that start at the first
+        /// line of the transaction, or `InstructionUpdate::event_log_messages()`.
         ///
         pub fn resolve_events_from_logs(
             logs: &[String],

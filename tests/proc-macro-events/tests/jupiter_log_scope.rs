@@ -282,6 +282,40 @@ async fn event_enabled_parser_routes_instruction_errors_to_failed_topic() {
     );
 }
 
+/// After `Log truncated`, the log limit can drop invoke and close lines, so the parser keeps
+/// no log events from a later instruction.
+#[tokio::test]
+async fn event_enabled_parser_skips_log_events_after_an_earlier_log_truncated() {
+    let shared = Arc::new(InstructionShared {
+        log_messages: vec![
+            format!("Program {GOOSEFX_PROGRAM_ID} invoke [1]"),
+            "Log truncated".to_string(),
+            format!("Program {GOOSEFX_PROGRAM_ID} success"),
+            format!("Program {JUPITER_PROGRAM_ID} invoke [1]"),
+            format!("Program data: {}", swap_event_log_payload()),
+            format!("Program {JUPITER_PROGRAM_ID} success"),
+        ],
+        ..InstructionShared::default()
+    });
+    let ix = InstructionUpdate {
+        program: p(JUPITER_PROGRAM_ID),
+        accounts: Vec::new(),
+        data: ROUTE_DISCRIMINATOR.to_vec(),
+        shared,
+        inner: Vec::new(),
+        path: Path::new_single(1),
+        log_range: 3..6,
+    };
+
+    let output = jupiter_regression::InstructionParser
+        .parse(&ix)
+        .await
+        .expect("the instruction itself still parses");
+
+    assert!(output.instruction.is_some());
+    assert!(output.program_events.is_empty());
+}
+
 #[test]
 fn check_json_serialization() {
     let args = jupiter_regression::event::SwapEventArgs::default();

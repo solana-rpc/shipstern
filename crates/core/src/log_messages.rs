@@ -856,8 +856,8 @@ mod tests {
     #[should_panic(expected = "base58 text of a 32-byte key")]
     fn program_data_rejects_text_that_is_not_a_key() { let _ = program_data(&[], "not a key"); }
 
-    /// Every log of up to 6 lines whose frames belong to the target or to an id one char off,
-    /// with data or `Program log:` spoof lines, and a `Log truncated` at each cut.
+    /// Every balanced log of up to 6 lines whose frames belong to the target or to an id one
+    /// char off, with data or `Program log:` spoof lines, and a `Log truncated` at each cut.
     #[test]
     fn program_data_returns_the_target_frame_payloads_on_every_small_log() {
         const MAX_LINES: usize = 6;
