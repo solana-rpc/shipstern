@@ -106,8 +106,10 @@ fn invoked_program(line: &str) -> Option<Pubkey> {
 }
 
 ///
-/// The `Program data:` payloads that `program` logs in its own frames. A payload from another
-/// program that it calls is skipped, and `Program log:` text never opens or closes a frame.
+/// The `Program data:` payloads that `program` logs in its own frames. `program` is the base58
+/// text that the `Pubkey` `Display` impl writes; debug builds panic on other text. A payload from
+/// another program that it calls is skipped, and `Program log:` text never opens or closes a
+/// frame.
 /// The scan stops at a `Log truncated` line: Agave writes it where the log limit first drops
 /// a line, and invoke or close lines after it can be missing. For the same reason, `logs` must
 /// not start after such a line. [`InstructionUpdate::event_log_messages`] is empty for an
@@ -124,12 +126,18 @@ fn invoked_program(line: &str) -> Option<Pubkey> {
 /// // Program OTHER success
 /// // Log truncated
 /// // Program data: BwgJ
-/// assert_eq!(program_data(&logs, &prog), ["AQID"]);
+/// assert_eq!(program_data(&logs, "PROG"), ["AQID"]);
 /// ```
 ///
 #[must_use]
-pub fn program_data<'a>(logs: &'a [String], program: &Pubkey) -> Vec<&'a str> {
-    let program = program.to_string();
+pub fn program_data<'a>(logs: &'a [String], program: &str) -> Vec<&'a str> {
+    debug_assert!(
+        bs58::decode(program)
+            .into_vec()
+            .is_ok_and(|key| key.len() == 32),
+        "program must be the base58 text of a 32-byte key",
+    );
+
     // One entry per open frame: true when `program` owns it.
     let mut frames = Vec::new();
     let mut payloads = Vec::new();
@@ -142,7 +150,7 @@ pub fn program_data<'a>(logs: &'a [String], program: &Pubkey) -> Vec<&'a str> {
         match classify_log_line(line) {
             // Agave prints the id from a Pubkey, so a text match is a key match. Any other id
             // still opens a frame for its close line to pop.
-            LogLineKind::Invoke => frames.push(line.split(' ').nth(1) == Some(program.as_str())),
+            LogLineKind::Invoke => frames.push(line.split(' ').nth(1) == Some(program)),
             LogLineKind::Close => {
                 frames.pop();
             },
@@ -840,8 +848,13 @@ mod tests {
             "Program data: AQIDBAUGBwgJCgsM",
         ]);
 
-        assert!(program_data(&logs, &KeyBytes::new([1; 32])).is_empty());
+        assert!(program_data(&logs, &KeyBytes::<32>::new([1; 32]).to_string()).is_empty());
     }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "base58 text of a 32-byte key")]
+    fn program_data_rejects_text_that_is_not_a_key() { let _ = program_data(&[], "not a key"); }
 
     /// Agave writes `Log truncated` once per transaction. Here an earlier instruction holds it,
     /// so the logs of the target have no marker.
@@ -877,7 +890,8 @@ mod tests {
         assign_log_messages(&shared.log_messages, &mut outer);
 
         assert_eq!(outer[1].log_range, 3..5);
-        assert!(program_data(outer[1].event_log_messages(), &KeyBytes::new([2; 32])).is_empty());
+        let p2 = KeyBytes::<32>::new([2; 32]).to_string();
+        assert!(program_data(outer[1].event_log_messages(), &p2).is_empty());
     }
 
     /// Covers payloads that mimic invoke/close lines for every caller of the

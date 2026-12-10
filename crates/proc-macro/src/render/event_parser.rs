@@ -17,12 +17,18 @@ type EnvelopedEvent<'a> = (
 
 pub fn event_parser(
     _program_name_camel: &CamelCaseString,
+    program_public_key: &str,
     events: &[codama_nodes::EventNode],
     has_instructions: bool,
     envelope: Option<&crate::parse::ProgramEnvelope>,
 ) -> TokenStream {
     let wrapper_ident = format_ident!("Events");
     let ev_mod = format_ident!("event");
+    // Same text as the `Pubkey` `Display` impl. An invalid key is a compile error elsewhere.
+    let program_id_base58 = bs58::decode(program_public_key)
+        .into_vec()
+        .map(|bytes| bs58::encode(bytes).into_string())
+        .unwrap_or_default();
 
     // Per-event parse helper functions
     // Resolved once from the validated pass so no codegen site re-decides it.
@@ -82,10 +88,11 @@ pub fn event_parser(
         pub fn resolve_events_from_logs(
             logs: &[String],
         ) -> Vec<#wrapper_ident> {
-            let target_program = ::shipstern_core::Pubkey::new(PROGRAM_ID);
+            // Base58 text built at macro time, so no per-call encode.
+            const PROGRAM_ID_BASE58: &str = #program_id_base58;
             let mut events = Vec::new();
 
-            for encoded in ::shipstern_core::log_messages::program_data(logs, &target_program) {
+            for encoded in ::shipstern_core::log_messages::program_data(logs, PROGRAM_ID_BASE58) {
                 let Some(decoded) = shipstern_parser::base64::Engine::decode(
                     &shipstern_parser::base64::engine::general_purpose::STANDARD,
                     encoded.trim(),
