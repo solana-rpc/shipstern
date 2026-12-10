@@ -3782,9 +3782,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3896,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-block-coordinator"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -3938,7 +3938,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-block-meta-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "prost",
  "prost-types",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-codama-from-anchor"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anchor-lang-idl",
  "bs58",
@@ -3963,7 +3963,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "borsh",
@@ -3979,7 +3979,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-kafka-sink"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "futures",
  "prost",
@@ -3997,7 +3997,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-mock"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bs58",
  "futures",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -4030,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-proc-macro"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-proto"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "prost",
  "protobuf-src",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-spl-token-extensions-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "borsh",
  "bs58",
@@ -4080,7 +4080,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-spl-token-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bs58",
  "prost",
@@ -4097,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-stake-pool-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "borsh",
  "prost",
@@ -4119,7 +4119,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-yellowstone-grpc-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -7998,11 +7998,10 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-grpc-client"
-version = "15.0.0"
+version = "17.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14d2f909d0f39eff9f03fca11c60115660defcf85c3eee5511ebb13c0ebc91d4"
+checksum = "43ced826981137d483a05ad37e9a0aeb98c8dd38d8ba0e1eb6f74c3eabc87fb2"
 dependencies = [
- "arc-swap",
  "bytes",
  "futures",
  "hyper",

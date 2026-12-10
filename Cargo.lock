@@ -717,6 +717,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eab1c04a571841102f5345a8fc0f6bb3d31c315dec879b5c6e42e40ce7ffa34e"
 
 [[package]]
+name = "ascii"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1403,6 +1409,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "choice"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3b71fc821deaf602a933ada5c845d088156d0cdf2ebf43ede390afe93466553"
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1413,6 +1425,12 @@ dependencies = [
  "serde",
  "windows-link",
 ]
+
+[[package]]
+name = "chunked_transfer"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "cid"
@@ -1565,7 +1583,7 @@ version = "3.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da3da6baa321ec19e1cc41d31bf599f00c783d0517095cdaf0332e3fe8d20680"
 dependencies = [
- "ascii",
+ "ascii 0.9.3",
  "byteorder",
  "either",
  "memchr",
@@ -3243,6 +3261,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "id-set"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9633fadf6346456cf8531119ba4838bc6d82ac4ce84d9852126dd2aa34d49264"
+
+[[package]]
 name = "ident_case"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4111,6 +4135,12 @@ dependencies = [
  "libc",
  "memoffset",
 ]
+
+[[package]]
+name = "nohash-hasher"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
 name = "nom"
@@ -5861,9 +5891,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -6047,7 +6077,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6069,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-block-coordinator"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bs58",
@@ -6085,6 +6115,7 @@ dependencies = [
  "solana-clock 3.2.1",
  "solana-commitment-config",
  "solana-hash",
+ "stateright",
  "tokio",
  "tracing",
  "yellowstone-block-machine",
@@ -6094,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-block-meta-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",
@@ -6107,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-bpf-loader-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bincode",
  "prost 0.14.4",
@@ -6123,7 +6154,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-codama-from-anchor"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anchor-lang-idl",
  "bs58",
@@ -6137,7 +6168,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "borsh",
@@ -6207,7 +6238,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-example-jetstreamer"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bs58",
@@ -6223,7 +6254,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-example-preconf"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "clap",
  "rustls",
@@ -6281,7 +6312,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-jetstream-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6317,7 +6348,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-kafka-sink"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "futures",
  "mockito",
@@ -6336,7 +6367,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-mock"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bs58",
  "futures",
@@ -6356,7 +6387,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -6371,7 +6402,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-preconf-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6396,7 +6427,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-proc-macro"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.22.1",
  "bs58",
@@ -6414,7 +6445,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-proto"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",
@@ -6427,7 +6458,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-slot-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "shipstern-core",
  "shipstern-mock",
@@ -6436,7 +6467,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-solana-rpc-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6455,7 +6486,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-solana-snapshot-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "agave-fs",
  "agave-snapshots",
@@ -6482,7 +6513,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-spl-token-extensions-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "borsh",
  "bs58",
@@ -6510,7 +6541,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-spl-token-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "bs58",
  "bytemuck",
@@ -6533,7 +6564,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-stake-pool-parser"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "borsh",
  "prost 0.14.4",
@@ -6550,7 +6581,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-stream"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -6581,7 +6612,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-yellowstone-fumarole-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytesize 2.7.0",
@@ -6601,7 +6632,7 @@ dependencies = [
 
 [[package]]
 name = "shipstern-yellowstone-grpc-source"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "clap",
@@ -10151,6 +10182,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "stateright"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd1157f21b11916f90fe1f2ac9a8d0e09a8813b28701584141060f414eedf6ba"
+dependencies = [
+ "ahash",
+ "choice",
+ "crossbeam-utils",
+ "dashmap 6.2.1",
+ "id-set",
+ "log",
+ "nohash-hasher",
+ "parking_lot",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tiny_http",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10430,6 +10481,18 @@ checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
 dependencies = [
  "num-conv",
  "time-core",
+]
+
+[[package]]
+name = "tiny_http"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
+dependencies = [
+ "ascii 1.1.0",
+ "chunked_transfer",
+ "httpdate",
+ "log",
 ]
 
 [[package]]
@@ -11720,11 +11783,10 @@ dependencies = [
 
 [[package]]
 name = "yellowstone-grpc-client"
-version = "15.0.0"
+version = "17.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14d2f909d0f39eff9f03fca11c60115660defcf85c3eee5511ebb13c0ebc91d4"
+checksum = "43ced826981137d483a05ad37e9a0aeb98c8dd38d8ba0e1eb6f74c3eabc87fb2"
 dependencies = [
- "arc-swap",
  "bytes",
  "futures",
  "hyper",
