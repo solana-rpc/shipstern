@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use async_trait::async_trait;
@@ -174,6 +177,8 @@ struct ShipsternStreamHandler {
     // The firehose retries a failed callback with no limit, so a closed `tx`
     // has to stop it through its shutdown signal.
     shutdown: broadcast::Sender<()>,
+    // A failed side-channel send stops the firehose before the range ends.
+    side_channel_closed: AtomicBool,
 }
 
 impl ShipsternStreamHandler {
@@ -211,7 +216,24 @@ impl ShipsternStreamHandler {
             wants_entries,
             entry_buffer: Mutex::new(HashMap::new()),
             shutdown: broadcast::channel(1).0,
+            side_channel_closed: AtomicBool::new(false),
         }
+    }
+
+    /// The source's exit status, from the firehose result and what the callbacks saw.
+    fn exit_status<E: std::fmt::Debug>(
+        &self,
+        result: Result<(), (E, u64)>,
+        start_slot: u64,
+        end_slot: u64,
+    ) -> Result<SourceExitStatus, Error> {
+        exit_status(
+            self.tx.is_closed(),
+            self.side_channel_closed.load(Ordering::Relaxed),
+            result,
+            start_slot,
+            end_slot,
+        )
     }
 
     fn precalculate_filters(filters: &Filters) -> FilterMatches {
@@ -447,6 +469,7 @@ impl ShipsternStreamHandler {
                         .send(PossibleLeaderSkippedEvent { slot })
                         .await
                         .map_err(|e| {
+                            self.side_channel_closed.store(true, Ordering::Relaxed);
                             let _ = self.shutdown.send(());
 
                             let error_msg =
@@ -569,7 +592,8 @@ pub struct JetstreamSourceConfig {
     #[serde(default = "default_stats_interval_slots")]
     pub stats_interval_slots: u64,
 
-    /// Optional side channel for `PossibleLeaderSkipped` events.
+    /// Optional side channel for `PossibleLeaderSkipped` events. Keep the receiver until `connect`
+    /// returns: a send to a dropped receiver stops the firehose, and `connect` returns an error.
     #[serde(skip)]
     #[arg(skip)]
     pub possible_leader_skipped_tx: Option<mpsc::Sender<PossibleLeaderSkippedEvent>>,
@@ -869,7 +893,7 @@ impl JetstreamSource {
         )
         .await;
 
-        exit_status(handler.tx.is_closed(), result, start_slot, end_slot)
+        handler.exit_status(result, start_slot, end_slot)
     }
 }
 
@@ -890,9 +914,11 @@ impl Drop for ShutdownOnDrop {
 }
 
 /// Map the firehose result to the source's exit status. A closed receiver means the runtime
-/// stopped, so it wins over the firehose result.
+/// stopped, so it wins over the firehose result. A closed side channel cut the range short,
+/// so the run fails.
 fn exit_status<E: std::fmt::Debug>(
     receiver_closed: bool,
+    side_channel_closed: bool,
     result: Result<(), (E, u64)>,
     start_slot: u64,
     end_slot: u64,
@@ -901,6 +927,12 @@ fn exit_status<E: std::fmt::Debug>(
         info!("Receiver dropped, Jetstream replay stopped");
 
         return Ok(SourceExitStatus::ReceiverDropped);
+    }
+
+    if side_channel_closed {
+        return Err(Error::ChannelSend(
+            "possible_leader_skipped_tx receiver dropped before the range ended".to_owned(),
+        ));
     }
 
     if let Err((error, slot)) = result {
@@ -1253,7 +1285,7 @@ slot-end = 2000
         );
     }
 
-    /// A dropped side-channel receiver must stop the firehose, as a dropped runtime receiver does.
+    /// A dropped side-channel receiver stops the firehose and fails the run.
     #[tokio::test]
     async fn a_closed_side_channel_signals_shutdown() {
         let (updates_tx, _updates_rx) = mpsc::channel(4);
@@ -1272,25 +1304,37 @@ slot-end = 2000
 
         assert!(result.is_err(), "the send fails");
         assert!(shutdown.try_recv().is_ok(), "the firehose is told to stop");
+        // The firehose returns Ok(()) after a shutdown (jetstreamer-firehose e522a67).
+        assert!(
+            handler.exit_status::<&str>(Ok(()), 0, 10).is_err(),
+            "a cut-short replay must not exit as Completed"
+        );
     }
 
     #[test]
     fn a_closed_receiver_exits_with_receiver_dropped() {
         assert!(matches!(
-            exit_status::<&str>(true, Ok(()), 0, 10),
+            exit_status::<&str>(true, false, Ok(()), 0, 10),
             Ok(SourceExitStatus::ReceiverDropped)
         ));
         assert!(matches!(
-            exit_status::<&str>(false, Ok(()), 0, 10),
+            exit_status::<&str>(false, false, Ok(()), 0, 10),
             Ok(SourceExitStatus::Completed)
         ));
-        assert!(exit_status(false, Err(("boom", 7)), 0, 10).is_err());
+        assert!(exit_status(false, false, Err(("boom", 7)), 0, 10).is_err());
         assert!(
             matches!(
-                exit_status(true, Err(("boom", 7)), 0, 10),
+                exit_status(true, false, Err(("boom", 7)), 0, 10),
                 Ok(SourceExitStatus::ReceiverDropped)
             ),
             "a closed receiver wins over a firehose error"
+        );
+        assert!(
+            matches!(
+                exit_status::<&str>(true, true, Ok(()), 0, 10),
+                Ok(SourceExitStatus::ReceiverDropped)
+            ),
+            "a closed receiver wins over a closed side channel"
         );
     }
 

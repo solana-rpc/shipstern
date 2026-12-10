@@ -189,8 +189,22 @@ mod tests {
         }
     }
 
+    /// A tonic client yields `None` after the server's error status, so the lag tests check the
+    /// server side: wait up to 2 s for it to drop every receiver of these channels.
+    async fn receivers_dropped(txs: &[&broadcast::Sender<Any>]) -> bool {
+        let wait = async {
+            while txs.iter().any(|tx| tx.receiver_count() > 0) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .is_ok()
+    }
+
     /// Over a real socket a lag reaches the client as one `INTERNAL` status, and
-    /// then tonic ends the response, so later updates never arrive.
+    /// then tonic ends the response, so the server drops its receiver.
     #[tokio::test]
     async fn a_lagged_client_gets_one_status_and_then_the_stream_ends() {
         let tx = broadcast::channel(2).0;
@@ -227,15 +241,13 @@ mod tests {
         assert_eq!(first.code(), tonic::Code::Internal);
         assert_eq!(first.message(), "lagged to receive geyser messages");
 
-        let _ = tx.send(msg(9));
-        let next = tokio::time::timeout(Duration::from_secs(2), stream.message()).await;
-        assert!(matches!(next, Ok(Ok(None))), "{next:?}");
+        assert!(receivers_dropped(&[&tx]).await);
 
         server.abort();
     }
 
-    /// A lag on one program ends the whole `subscribe_many` response, so the other program's
-    /// updates stop too.
+    /// A lag on one program ends the whole `subscribe_many` response, so the server drops the
+    /// other program's receiver too.
     #[tokio::test]
     async fn a_lag_on_one_program_ends_subscribe_many_for_every_program() {
         const OTHER: &str = "SysvarC1ock11111111111111111111111111111111";
@@ -268,6 +280,9 @@ mod tests {
             .unwrap()
             .into_inner();
 
+        // The server subscribes every program before it answers, so `other` has a receiver now.
+        assert_eq!(other.receiver_count(), 1);
+
         // The current-thread runtime runs the server only at the next await, so
         // all five land before the server reads one.
         for n in 0..5 {
@@ -277,9 +292,7 @@ mod tests {
         let first = tokio::time::timeout(Duration::from_secs(2), stream.message()).await;
         assert_eq!(first.unwrap().unwrap_err().code(), tonic::Code::Internal);
 
-        let _ = other.send(msg(9));
-        let next = tokio::time::timeout(Duration::from_secs(2), stream.message()).await;
-        assert!(matches!(next, Ok(Ok(None))), "{next:?}");
+        assert!(receivers_dropped(&[&lagged, &other]).await);
 
         server.abort();
     }
