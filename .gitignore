@@ -1,5 +1,6 @@
 target/
 crates/mock/fixtures
+**/fixtures/.tmp*
 *.env*
 .DS_Store
 **/.DS_Store

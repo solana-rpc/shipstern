@@ -455,7 +455,7 @@ pub async fn load_fixture<P: ProgramParser>(
     fixture: &str,
     parser: &P,
 ) -> Result<FixtureData, Box<dyn std::error::Error>> {
-    maybe_create_fixture_dir()?;
+    fs::create_dir_all(FIXTURES_PATH)?;
     let path = fixture_path(fixture)?;
 
     if path.is_file() {
@@ -564,25 +564,25 @@ fn write_fixture(
                 let writable = AccountInfo::try_from(account.clone())?;
                 let data = serde_json::to_string(&writable)?;
 
-                fs::write(&path, data)?;
+                write_atomically(&path, data.as_bytes())?;
             },
             FixtureData::Instructions(fixture) => {
                 let data = serde_json::to_string(&fixture)?;
-                fs::write(&path, data)?;
+                write_atomically(&path, data.as_bytes())?;
             },
         }
         Ok(data)
     }
 }
 
-fn maybe_create_fixture_dir() -> std::io::Result<()> {
-    let dir_exists = Path::new(FIXTURES_PATH).is_dir();
+/// Writes to a sibling temp file and renames it into place, so a concurrent reader sees either
+/// the old file or the whole new one.
+fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    std::io::Write::write_all(&mut tmp, data)?;
 
-    if dir_exists {
-        return Ok(());
-    }
-
-    std::fs::create_dir(FIXTURES_PATH)
+    tmp.persist(path).map(drop).map_err(|e| e.error)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -768,5 +768,17 @@ mod tests {
         assert_eq!(params[0], "sig");
         assert_eq!(params[1]["maxSupportedTransactionVersion"], 1);
         assert_eq!(params[1]["encoding"], "json");
+    }
+
+    #[test]
+    fn write_atomically_replaces_the_file_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.json");
+
+        write_atomically(&path, b"old").unwrap();
+        write_atomically(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
