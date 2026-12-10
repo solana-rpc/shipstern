@@ -83,6 +83,7 @@ spl-type-length-value = "^0.9.0"
 spl-token-group-interface = "^0.7.2"
 spl-token-metadata-interface = "^1.0.0"
 rustls = "^0.23"
+stateright = "^0.31.0"
 strum = "^0.27"
 strum_macros = "^0.27"
 syn = { version = "2", default-features = false }
