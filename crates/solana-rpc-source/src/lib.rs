@@ -30,7 +30,8 @@ impl From<String> for TaskStop {
     fn from(msg: String) -> Self { Self::Failed(msg) }
 }
 
-/// A `Source` implementation for the Solana Accounts RPC API.
+/// A `Source` that reads accounts with `getProgramAccounts`. A reply without a context slot
+/// fails the run.
 #[derive(Debug)]
 pub struct SolanaAccountsRpcSource {
     config: SolanaAccountsRpcConfig,
@@ -91,10 +92,12 @@ impl SourceTrait for SolanaAccountsRpcSource {
 
                     tasks_set.spawn(async move {
                         // `get_program_ui_accounts_with_config` drops the context slot, so
-                        // this calls `send` to keep it.
+                        // this calls `send` to keep it. The server sets it to the bank it read:
+                        // https://github.com/anza-xyz/agave/blob/a203300045b405f86c9c84308b2eae76af69ac3b/rpc/src/rpc.rs#L606-L674
                         let account_config = RpcAccountInfoConfig {
                             encoding: Some(UiAccountEncoding::Base64),
                             data_slice: None,
+                            // `send` does not add the client's commitment, as the helper did.
                             commitment: Some(client.commitment()),
                             min_context_slot: None,
                         };
@@ -114,13 +117,13 @@ impl SourceTrait for SolanaAccountsRpcSource {
                             .map_err(|e| {
                                 format!(
                                     "Failed to get program accounts for source: solana-rpc, \
-                                     filter: {filter_id}: {e}"
+                                     filter: {filter_id}, program: {program_id}: {e}"
                                 )
                             })?;
                         let OptionalContext::Context(response) = response else {
                             return Err(TaskStop::Failed(format!(
                                 "The RPC server sent no context slot for source: solana-rpc, \
-                                 filter: {filter_id}"
+                                 filter: {filter_id}, program: {program_id}"
                             )));
                         };
 
@@ -184,8 +187,8 @@ impl SourceTrait for SolanaAccountsRpcSource {
             }
         }
 
-        // The runtime treats a source `Err` as fatal, so the first stop aborts the other tasks.
-        // The loop still waits for them to end, so none sends after `connect` returns.
+        // A source `Err` is fatal and a dropped receiver takes no more updates, so the first stop
+        // aborts the other tasks. The loop waits for them, so none sends after `connect` returns.
         let mut stop: Option<TaskStop> = None;
 
         while let Some(task_result) = tasks_set.join_next().await {
@@ -204,7 +207,7 @@ impl SourceTrait for SolanaAccountsRpcSource {
                 },
             };
 
-            // The first stop sets the result; a later failure or panic is only logged.
+            // A later failure or panic is only logged.
             if stop.is_none() {
                 tasks_set.abort_all();
                 stop = Some(reason);

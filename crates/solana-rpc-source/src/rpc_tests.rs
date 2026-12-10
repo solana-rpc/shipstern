@@ -79,17 +79,28 @@ async fn serve(respond: fn(&str) -> Option<String>) -> String {
     endpoint
 }
 
-fn program_accounts_reply() -> String {
+/// One `getProgramAccounts` entry for the account `[3; 32]` with data "hi".
+fn account_entry(owner: &str) -> String {
     let account = Pubkey::new_from_array([3; 32]);
-    let owner = Pubkey::new_from_array(OWNER_A);
 
     format!(
-        r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{{"pubkey":"{account}","account":{{"lamports":5,"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}}}]}}}}"#
+        r#"{{"pubkey":"{account}","account":{{"lamports":5,"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}}}"#
     )
 }
 
-/// The reply is an error unless the request asks at the source's commitment. As on Agave, the
-/// reply has a context slot only when the request sets `withContext`.
+fn reply_at_context_slot(entries: &[String]) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{}]}}}}"#,
+        entries.join(",")
+    )
+}
+
+fn program_accounts_reply() -> String {
+    reply_at_context_slot(&[account_entry(&Pubkey::new_from_array(OWNER_A).to_string())])
+}
+
+/// Replies with an error unless the request sets `confirmed`, the source's commitment. As on
+/// Agave, the reply has a context slot only when the request sets `withContext`.
 fn answer_one_account(body: &str) -> Option<String> {
     if !body.contains(r#""commitment":"confirmed""#) {
         return Some(
@@ -277,25 +288,21 @@ async fn the_first_failure_aborts_the_other_owners() {
     assert!(err.to_string().contains("boom"), "got {err}");
 }
 
-/// Owner A fails on a bad owner, then owner B, on a full channel, ends with `ReceiverDropped`.
-/// `connect` reads both stops only after both tasks end, and the first must set the result.
-/// This relies on tokio `join_next` returning tasks in the order they ended.
+/// Owner A fails on a bad owner. Then owner B, blocked on a full channel, ends with
+/// `ReceiverDropped`. `connect` reads both stops only after both tasks end, and the first
+/// must set the result. This relies on tokio's `join_next` returning tasks in the order they
+/// ended, which tokio 1.54 does but does not document.
 #[tokio::test]
 async fn the_first_stop_sets_the_result() {
     fn bad_owner_for_a(body: &str) -> Option<String> {
-        let account = Pubkey::new_from_array([3; 32]);
         let owner = if body.contains(&Pubkey::new_from_array(OWNER_A).to_string()) {
             "bad".to_string()
         } else {
             Pubkey::new_from_array(OWNER_B).to_string()
         };
-        let entry = format!(
-            r#"{{"pubkey":"{account}","account":{{"lamports":5,"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}}}"#
-        );
+        let entry = account_entry(&owner);
 
-        Some(format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{entry},{entry}]}}}}"#
-        ))
+        Some(reply_at_context_slot(&[entry.clone(), entry]))
     }
 
     async fn wait_for_senders<T>(senders: &mpsc::WeakSender<T>, count: usize) {

@@ -227,7 +227,7 @@ fn source_for(ledger: &Path, channel_size: usize) -> SolanaSnapshotSource {
     })
 }
 
-/// Accounts owned by the system program, which the genesis and the transfer create.
+/// A filter for accounts owned by the system program, which the genesis and the transfer create.
 fn system_owned_accounts() -> Filters {
     let prefilter = Prefilter::builder()
         .account_owners([Pubkey::default()])
@@ -280,7 +280,40 @@ async fn a_receiver_dropped_mid_scan_is_receiver_dropped() {
     );
 }
 
-/// The bank load runs off the runtime worker, so a single-thread runtime runs other tasks
+/// A finished scan returns `Completed`, so the runtime drains its buffer before it stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_scan_is_completed() {
+    let ledger = ledger_with_full_archive();
+    let (tx, mut rx) = mpsc::channel(8);
+    let source = source_for(ledger.path(), 8);
+
+    let connect = tokio::spawn(async move {
+        source
+            .connect(SourceContext::new(system_owned_accounts(), tx))
+            .await
+    });
+
+    let mut recipient_slot = None;
+    while let Some(update) = rx.recv().await {
+        let Some(UpdateOneof::Account(account)) = update.expect("no stream error").update_oneof
+        else {
+            continue;
+        };
+        if account.account.expect("account info").pubkey == RECIPIENT.to_bytes() {
+            recipient_slot = Some(account.slot);
+        }
+    }
+
+    let result = connect.await.expect("the source task does not panic");
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    assert_eq!(recipient_slot, Some(ARCHIVE_SLOT));
+}
+
+/// The bank load runs off the Tokio worker, so a single-thread runtime runs other tasks
 /// while it loads.
 #[tokio::test(flavor = "current_thread")]
 async fn the_bank_load_keeps_the_runtime_worker_free() {

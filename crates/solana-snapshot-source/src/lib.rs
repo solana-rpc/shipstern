@@ -250,7 +250,7 @@ impl SourceTrait for SolanaSnapshotSource {
 
         let filter_owner_key_lookup = FilterOwnerKeyLookup::new(&filters);
 
-        // Loading the bank takes minutes and would hold a runtime worker.
+        // Loading the bank can take minutes and would hold a Tokio worker.
         let ledger_path = self.config.ledger_path.clone();
         let solana_snapshot =
             tokio::task::spawn_blocking(move || SolanaSnapshot::load_ledger(ledger_path))
@@ -291,8 +291,8 @@ impl SourceTrait for SolanaSnapshotSource {
 
         let tx_sender = tx.clone();
         let sender_handle = tokio::spawn(async move {
-            // A send fails only when the runtime stopped. Returning drops `sync_rx`, but the scan
-            // has no abort flag, so it still walks the ledger and `connect` returns when it ends.
+            // A send fails only when the runtime stopped. Returning drops `sync_rx`, so the scan
+            // sets `is_closed` and skips the rest, but `scan_all_accounts` still walks the ledger.
             while let Some(event) = sync_rx.recv().await {
                 match event {
                     Event::AccountUpdate {
@@ -381,17 +381,25 @@ impl SourceTrait for SolanaSnapshotSource {
                 Ok(())
             })
             .await
-            .map_err(|_| ShipsternError::Io(std::io::Error::other("Scan thread panicked")))
+            .map_err(|e| {
+                ShipsternError::Io(std::io::Error::other(format!("Scan thread failed: {e}")))
+            })
         });
 
+        // A join error takes the same path as a scan error, so the sender ends before `connect`.
         let scan_result = scan_handle
             .await
-            .map_err(|_| ShipsternError::Io(std::io::Error::other("Scan task panicked")))?
-            .and_then(std::convert::identity);
+            .map_err(|e| {
+                ShipsternError::Io(std::io::Error::other(format!("Scan task failed: {e}")))
+            })
+            .flatten()
+            .flatten();
 
         if let Err(error) = scan_result {
             drop(sync_tx);
-            let _ = sender_handle.await;
+            if let Err(e) = sender_handle.await {
+                tracing::warn!(err = %e, "Snapshot sender task failed after a scan error");
+            }
 
             return Err(error);
         }
