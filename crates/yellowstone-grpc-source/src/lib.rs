@@ -15,8 +15,8 @@ use tokio::{
     time::Instant,
 };
 use yellowstone_grpc_client::{
-    Backoff, GeyserGrpcBuilder, GeyserGrpcBuilderError, GeyserGrpcClient, ReconnectConfig,
-    ReconnectEvent, SubscribeRequestSink,
+    Backoff, Disconnected, GeyserGrpcBuilder, GeyserGrpcBuilderError, GeyserGrpcClient,
+    ReconnectConfig, ReconnectEvent, SubscribeRequestSink,
 };
 use yellowstone_grpc_proto::{
     geyser::{subscribe_update::UpdateOneof, SubscribeRequest, SubscribeUpdate},
@@ -104,10 +104,9 @@ pub struct YellowstoneGrpcConfig {
     ///
     /// At confirmed or finalized the source subscribes again a few slots before a checkpoint, and
     /// adds a `slots` filter so a slot is on record even before the first matching update. At
-    /// processed the client replays the cut-off banks, which needs no `from_slot` and no
-    /// `RuntimeHandle`, holds replayed updates in memory until they finalize, can repeat the
-    /// cut-off block, and adds its own `blocks_meta` and `slots` filters. Set it to `false` for a
-    /// server on yellowstone-grpc proto 12.7 or older, or one without stored slots.
+    /// processed, with no `from_slot` and no `RuntimeHandle`, the client replays from the last
+    /// confirmed slot, can repeat every bank from there, and adds its own `blocks_meta` and
+    /// `slots` filters. Set it to `false` for a server without stored slots.
     ///
     #[arg(long, env, default_value_t = true)]
     #[serde(default = "default_auto_reconnect")]
@@ -237,7 +236,7 @@ impl YellowstoneGrpcConfig {
     }
 
     /// How a lost stream is recovered. `has_handle` says a `RuntimeHandle` can change the
-    /// request mid-stream, which the client's bank replay cannot follow.
+    /// request mid-stream; a processed stream then does not reconnect.
     pub fn reconnect_mode(&self, has_handle: bool) -> ReconnectMode {
         if self.backoff().is_none() {
             return ReconnectMode::Off;
@@ -255,9 +254,8 @@ impl YellowstoneGrpcConfig {
 /// How the source recovers a lost stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconnectMode {
-    /// The client replays the cut-off banks. Only a processed stream from the tip with a
-    /// fixed request, since a slot can have several banks there and only the client's replay
-    /// can retract one.
+    /// The client replays from the last confirmed slot, so handlers can see banks twice. Only
+    /// a processed stream from the tip with a fixed request.
     BankReplay,
     /// The source subscribes again a few slots before a checkpoint and drops the repeats it has
     /// a record of. It adds its own `slots` filter, whose status shows that a slot is complete
@@ -533,22 +531,29 @@ async fn send_filter_update<S>(
 ///
 /// Unwrap a reconnect event into the update the runtime takes.
 ///
-/// After a reconnect the client names the banks that were cut off, then replays them.
-/// Updates already sent cannot be taken back, so handlers can see them twice.
+/// The client replays from the last confirmed slot, and updates already sent cannot be taken
+/// back, so handlers can see them twice. Before the first confirmed slot the client would
+/// resume at the tip and skip updates, so the run ends, as in `SlotResume`.
 ///
 async fn reconnect_update(
     event: Result<ReconnectEvent, Status>,
 ) -> Option<Result<SubscribeUpdate, Status>> {
     match event {
-        Ok(ReconnectEvent::Update { update, .. }) => Some(Ok(update)),
-        Ok(ReconnectEvent::DiscardBanks { banks, reason, .. }) => {
+        Ok(ReconnectEvent::Update(update)) => Some(Ok(update)),
+        Ok(ReconnectEvent::Disconnected(Disconnected {
+            partial_banks,
+            replay_from_slot: Some(slot),
+        })) => {
             tracing::warn!(
-                bank_count = banks.len(),
-                ?reason,
-                "Reconnect replays banks that were cut off; handlers can see their updates twice"
+                partial_banks = partial_banks.len(),
+                slot,
+                "Stream lost; the client replays from `slot`, so handlers can see updates twice"
             );
             None
         },
+        Ok(ReconnectEvent::Disconnected(_)) => Some(Err(Status::unavailable(
+            "Stream lost before the first confirmed slot; the tip would skip updates",
+        ))),
         Err(status) => Some(Err(status)),
     }
 }
@@ -694,19 +699,7 @@ where
                             break StreamStop::Lost(Some(status));
                         }
 
-                        // Every other error ends the run. Only an older server fails the
-                        // bank replay on a missing bank_id, so name the fix for that one.
-                        if mode == ReconnectMode::BankReplay
-                            && status.code() == Code::FailedPrecondition
-                            && status.message().contains("bank_id")
-                        {
-                            tracing::warn!(
-                                "The server sends no bank_id, so the client's bank replay \
-                                 cannot reconnect; set auto-reconnect = false in the source \
-                                 config (YellowstoneGrpcConfig::auto_reconnect) to run \
-                                 without reconnect"
-                            );
-                        }
+                        // Every other error ends the run.
                         break StreamStop::Exit(stream_error(&tx, status).await);
                     },
                     None if mode == ReconnectMode::SlotResume => break StreamStop::Lost(None),
@@ -822,15 +815,15 @@ mod tests {
     use shipstern::{sources::SourceExitStatus, Error as ShipsternError};
     use shipstern_core::{AccountPrefilter, Filters, Prefilter, Pubkey};
     use tokio::sync::{mpsc, watch};
-    use yellowstone_grpc_client::Backoff;
+    use yellowstone_grpc_client::{Backoff, BankRef, Disconnected, ReconnectEvent};
     use yellowstone_grpc_proto::{
         geyser::{subscribe_update::UpdateOneof, SlotStatus, SubscribeUpdate},
         tonic::{Code, Status},
     };
 
     use super::{
-        accept_update, build_subscribe_request, is_recoverable, retry_delay, run_stream,
-        send_filter_update, CommitmentLevel, ReconnectMode, SubscribeRequest,
+        accept_update, build_subscribe_request, is_recoverable, reconnect_update, retry_delay,
+        run_stream, send_filter_update, CommitmentLevel, ReconnectMode, SubscribeRequest,
         YellowstoneGrpcConfig, SLOT_RESUME_IDLE_TIMEOUT,
     };
     use crate::resume::{
@@ -981,8 +974,8 @@ mod tests {
         assert!(sink.sent.is_empty());
     }
 
-    /// The client's bank replay takes only a processed stream from the tip with a fixed
-    /// request. Confirmed and finalized resume from a slot checkpoint whatever the request.
+    /// Bank replay is only for a processed stream from the tip with a fixed request. Confirmed
+    /// and finalized resume from a slot checkpoint whatever the request.
     #[test]
     fn reconnect_mode_follows_commitment_and_request() {
         let config = |extra: &str| {
@@ -1603,6 +1596,31 @@ mod tests {
         let from_a_slot = run_scripted("from-slot = 90", 2, pings(), None).await;
         assert_eq!(from_slots(&from_a_slot), [Some(90); 3]);
         assert!(stopped_on_the_loss(&from_a_slot));
+    }
+
+    /// The client's reconnect keeps the run when it replays from a slot. With no slot it would
+    /// resume at the tip, so the run ends, as in the slot checkpoint mode.
+    #[tokio::test]
+    async fn a_disconnect_ends_the_run_only_with_no_replay_slot() {
+        let disconnect = |replay_from_slot| {
+            Ok(ReconnectEvent::Disconnected(Disconnected {
+                partial_banks: vec![BankRef {
+                    slot: 10,
+                    bank_id: 1,
+                }],
+                replay_from_slot,
+            }))
+        };
+
+        assert!(reconnect_update(disconnect(Some(9))).await.is_none());
+        assert!(matches!(
+            reconnect_update(disconnect(None)).await,
+            Some(Err(status)) if status.code() == Code::Unavailable
+        ));
+        assert!(matches!(
+            reconnect_update(Ok(ReconnectEvent::Update(ping()))).await,
+            Some(Ok(_))
+        ));
     }
 
     /// A reopen that fails counts like a loss and is tried again. The replay then delivers only

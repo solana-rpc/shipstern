@@ -9,6 +9,8 @@ use solana_account_decoder_client_types::UiAccountEncoding;
 use solana_client::{
     nonblocking::rpc_client::RpcClient,
     rpc_config::{RpcAccountInfoConfig, RpcProgramAccountsConfig},
+    rpc_request::RpcRequest,
+    rpc_response::{OptionalContext, RpcKeyedAccount},
 };
 use solana_commitment_config::CommitmentConfig;
 use solana_pubkey::Pubkey;
@@ -18,7 +20,18 @@ use yellowstone_grpc_proto::geyser::{
     SubscribeUpdateAccountInfo,
 };
 
-/// A `Source` implementation for the Solana Accounts RPC API.
+/// Why one fetch task stopped the source.
+enum TaskStop {
+    ReceiverDropped,
+    Failed(String),
+}
+
+impl From<String> for TaskStop {
+    fn from(msg: String) -> Self { Self::Failed(msg) }
+}
+
+/// A `Source` that reads accounts with `getProgramAccounts`. A reply without a context slot
+/// fails the run.
 #[derive(Debug)]
 pub struct SolanaAccountsRpcSource {
     config: SolanaAccountsRpcConfig,
@@ -57,7 +70,6 @@ impl FromConfig for SolanaAccountsRpcSource {
 
 #[async_trait]
 impl SourceTrait for SolanaAccountsRpcSource {
-    #[allow(deprecated)] // get_program_accounts_with_config is deprecated but replacement not yet stable
     async fn connect(&self, ctx: SourceContext) -> Result<SourceExitStatus, ShipsternError> {
         let SourceContext { filters, tx, .. } = ctx;
         let config = &self.config;
@@ -79,39 +91,49 @@ impl SourceTrait for SolanaAccountsRpcSource {
                     );
 
                     tasks_set.spawn(async move {
-                        let slot = client.get_slot().await.map_err(|e| {
-                            format!(
-                                "Failed to get slot for source: solana-rpc, filter: {filter_id}: \
-                                 {e}"
-                            )
-                        })?;
-
-                        // solana-client 4.x dropped `get_program_accounts_with_config`;
-                        // the config-taking call now yields RPC-encoded `UiAccount`s.
-                        let accounts = client
-                            .get_program_ui_accounts_with_config(
-                                &program_id,
-                                RpcProgramAccountsConfig {
-                                    filters: None,
-                                    account_config: RpcAccountInfoConfig {
-                                        encoding: Some(UiAccountEncoding::Base64),
-                                        data_slice: None,
-                                        commitment: None, // Already set in the client
-                                        min_context_slot: None,
-                                    },
-                                    with_context: Some(true),
-                                    sort_results: Some(false),
-                                },
+                        // `get_program_ui_accounts_with_config` drops the context slot, so
+                        // this calls `send` to keep it. The server sets it to the bank it read:
+                        // https://github.com/anza-xyz/agave/blob/a203300045b405f86c9c84308b2eae76af69ac3b/rpc/src/rpc.rs#L606-L674
+                        let account_config = RpcAccountInfoConfig {
+                            encoding: Some(UiAccountEncoding::Base64),
+                            data_slice: None,
+                            // `send` does not add the client's commitment, as the helper did.
+                            commitment: Some(client.commitment()),
+                            min_context_slot: None,
+                        };
+                        let params =
+                            serde_json::json!([program_id.to_string(), RpcProgramAccountsConfig {
+                                filters: None,
+                                account_config,
+                                with_context: Some(true),
+                                sort_results: Some(false),
+                            }]);
+                        let response = client
+                            .send::<OptionalContext<Vec<RpcKeyedAccount>>>(
+                                RpcRequest::GetProgramAccounts,
+                                params,
                             )
                             .await
                             .map_err(|e| {
                                 format!(
                                     "Failed to get program accounts for source: solana-rpc, \
-                                     filter: {filter_id}: {e}"
+                                     filter: {filter_id}, program: {program_id}: {e}"
                                 )
                             })?;
+                        let OptionalContext::Context(response) = response else {
+                            return Err(TaskStop::Failed(format!(
+                                "The RPC server sent no context slot for source: solana-rpc, \
+                                 filter: {filter_id}, program: {program_id}"
+                            )));
+                        };
 
-                        for (acc_pubkey, account) in accounts {
+                        let slot = response.context.slot;
+
+                        for RpcKeyedAccount {
+                            pubkey: acc_pubkey,
+                            account,
+                        } in response.value
+                        {
                             let owner = Pubkey::from_str(&account.owner).map_err(|e| {
                                 format!(
                                     "Failed to parse owner {} for source: solana-rpc, filter: \
@@ -121,11 +143,18 @@ impl SourceTrait for SolanaAccountsRpcSource {
                             })?;
 
                             let Some(data) = account.data.decode() else {
-                                return Err(format!(
+                                return Err(TaskStop::Failed(format!(
                                     "Failed to decode account data for {acc_pubkey} from source: \
                                      solana-rpc, filter: {filter_id}"
-                                ));
+                                )));
                             };
+
+                            let acc_pubkey = Pubkey::from_str(&acc_pubkey).map_err(|e| {
+                                format!(
+                                    "Failed to parse pubkey {acc_pubkey} for source: solana-rpc, \
+                                     filter: {filter_id}: {e}"
+                                )
+                            })?;
 
                             let update = SubscribeUpdate {
                                 filters: vec![filter_id.clone()],
@@ -147,132 +176,51 @@ impl SourceTrait for SolanaAccountsRpcSource {
                                 })),
                             };
 
-                            let res = tx.send(Ok(update)).await;
-
-                            if res.is_err() {
-                                return Err(format!(
-                                    "Failed to send update to buffer for source: solana-rpc, \
-                                     filter: {filter_id}"
-                                ));
+                            if tx.send(Ok(update)).await.is_err() {
+                                return Err(TaskStop::ReceiverDropped);
                             }
                         }
 
-                        Ok::<(), String>(())
+                        Ok::<(), TaskStop>(())
                     });
                 }
             }
         }
 
-        // One task runs per (filter, owner) pair and the runtime treats a source
-        // `Err` as fatal, so the first failure wins: keeping later errors adds
-        // nothing, and updates already sent by sibling tasks stay in the buffer.
-        let mut first_error: Option<String> = None;
+        // A source `Err` is fatal and a dropped receiver takes no more updates, so the first stop
+        // aborts the other tasks. The loop waits for them, so none sends after `connect` returns.
+        let mut stop: Option<TaskStop> = None;
 
         while let Some(task_result) = tasks_set.join_next().await {
-            let msg = match task_result {
+            let reason = match task_result {
                 Ok(Ok(())) => continue,
-                Ok(Err(msg)) => {
+                Ok(Err(TaskStop::ReceiverDropped)) => TaskStop::ReceiverDropped,
+                Ok(Err(TaskStop::Failed(msg))) => {
                     tracing::error!(%msg, "Solana RPC source task failed");
-                    msg
+                    TaskStop::Failed(msg)
                 },
+                // A cancel after the first stop comes from our own `abort_all`.
+                Err(e) if e.is_cancelled() && stop.is_some() => continue,
                 Err(e) => {
                     tracing::error!(err = %e, "Solana RPC source task panicked or was cancelled");
-                    e.to_string()
+                    TaskStop::Failed(e.to_string())
                 },
             };
 
-            first_error.get_or_insert(msg);
+            // A later failure or panic is only logged.
+            if stop.is_none() {
+                tasks_set.abort_all();
+                stop = Some(reason);
+            }
         }
 
-        if let Some(msg) = first_error {
-            return Err(ShipsternError::Other(msg.into()));
+        match stop {
+            Some(TaskStop::ReceiverDropped) => Ok(SourceExitStatus::ReceiverDropped),
+            Some(TaskStop::Failed(msg)) => Err(ShipsternError::Other(msg.into())),
+            None => Ok(SourceExitStatus::Completed),
         }
-
-        Ok(SourceExitStatus::Completed)
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-
-    use shipstern::{
-        sources::{FromConfig, SourceContext, SourceTrait},
-        CommitmentLevel,
-    };
-    use shipstern_core::{Filters, Prefilter};
-    use tokio::sync::mpsc;
-
-    use super::{SolanaAccountsRpcConfig, SolanaAccountsRpcSource};
-
-    #[test]
-    fn connect_reports_rpc_errors_instead_of_panicking() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
-
-        runtime.block_on(async {
-            let filters = Filters::new(HashMap::from([(
-                "test-filter".to_string(),
-                Prefilter::builder()
-                    .account_owners([[1_u8; 32]])
-                    .build()
-                    .expect("account owner filter should build"),
-            )]));
-            let source = SolanaAccountsRpcSource::from_config(SolanaAccountsRpcConfig {
-                endpoint: "http://127.0.0.1:9".to_string(),
-                timeout: 1,
-                commitment_level: Some(CommitmentLevel::Confirmed),
-            });
-            let (tx, mut rx) = mpsc::channel(1);
-
-            let result = source.connect(SourceContext::new(filters, tx)).await;
-
-            let Err(shipstern::Error::Other(err)) = result else {
-                panic!("expected a connect error, got {result:?}");
-            };
-            assert!(err
-                .to_string()
-                .contains("Failed to get slot for source: solana-rpc"));
-            assert!(rx.try_recv().is_err());
-        });
-    }
-
-    #[test]
-    fn connect_with_multiple_filters_reports_one_error() {
-        let runtime = tokio::runtime::Runtime::new().expect("runtime should build");
-
-        runtime.block_on(async {
-            let filters = Filters::new(HashMap::from([
-                (
-                    "filter-a".to_string(),
-                    Prefilter::builder()
-                        .account_owners([[1_u8; 32]])
-                        .build()
-                        .expect("account owner filter should build"),
-                ),
-                (
-                    "filter-b".to_string(),
-                    Prefilter::builder()
-                        .account_owners([[2_u8; 32]])
-                        .build()
-                        .expect("account owner filter should build"),
-                ),
-            ]));
-            let source = SolanaAccountsRpcSource::from_config(SolanaAccountsRpcConfig {
-                endpoint: "http://127.0.0.1:9".to_string(),
-                timeout: 1,
-                commitment_level: Some(CommitmentLevel::Confirmed),
-            });
-            let (tx, mut rx) = mpsc::channel(1);
-
-            let result = source.connect(SourceContext::new(filters, tx)).await;
-
-            let Err(shipstern::Error::Other(err)) = result else {
-                panic!("expected a connect error, got {result:?}");
-            };
-            assert!(err
-                .to_string()
-                .contains("Failed to get slot for source: solana-rpc"));
-            assert!(rx.try_recv().is_err());
-        });
-    }
-}
+mod rpc_tests;
