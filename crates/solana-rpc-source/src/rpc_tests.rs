@@ -210,6 +210,11 @@ async fn accounts_carry_the_slot_of_the_response_context() {
         .try_recv()
         .expect("one account update")
         .expect("no status");
+    assert_eq!(
+        update.filters,
+        ["filter-0"],
+        "the runtime routes by filter id"
+    );
     let Some(UpdateOneof::Account(account)) = update.update_oneof else {
         panic!("expected an account update, got {:?}", update.update_oneof);
     };
@@ -337,5 +342,392 @@ async fn the_first_stop_sets_the_result() {
     assert!(
         err.to_string().contains("Failed to parse owner bad"),
         "got {err}"
+    );
+}
+
+fn filters_for_key(key: [u8; 32]) -> Filters {
+    Filters::new(HashMap::from([(
+        "keys".to_string(),
+        Prefilter::builder()
+            .accounts([key])
+            .build()
+            .expect("account key filter should build"),
+    )]))
+}
+
+#[tokio::test]
+async fn a_get_multiple_accounts_reply_with_the_wrong_count_is_an_error() {
+    fn answer_no_accounts(_body: &str) -> Option<String> {
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[]}}}}"#
+        ))
+    }
+
+    fn answer_two_accounts(_body: &str) -> Option<String> {
+        let owner = Pubkey::new_from_array(OWNER_A);
+        let entry = format!(
+            r#"{{"lamports":5,"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}"#
+        );
+
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{entry},{entry}]}}}}"#
+        ))
+    }
+
+    for (answer, want) in [
+        (
+            answer_no_accounts as fn(&str) -> Option<String>,
+            "sent 0 accounts for 1 keys",
+        ),
+        (answer_two_accounts, "sent 2 accounts for 1 keys"),
+    ] {
+        let endpoint = serve(answer).await;
+        let (tx, _rx) = mpsc::channel(4);
+
+        let result = source_at(endpoint, 5)
+            .connect(SourceContext::new(filters_for_key([3; 32]), tx))
+            .await;
+
+        let Err(shipstern::Error::Other(err)) = result else {
+            panic!("expected a connect error, got {result:?}");
+        };
+        assert!(err.to_string().contains(want), "got {err}");
+    }
+}
+
+/// Keyed accounts get no server filter, so the client checks the owners and the filters. The
+/// reply for each key depends on its first byte, since the key order is random. Key 3 is also a
+/// cuckoo key, so it must arrive once.
+#[tokio::test]
+async fn keyed_accounts_must_match_the_owners_and_filters() {
+    use shipstern_core::{AccountFilter, LamportsCmp};
+
+    fn answer_by_key(body: &str) -> Option<String> {
+        let request: serde_json::Value = serde_json::from_str(body).expect("JSON request");
+        let entries: Vec<String> = request["params"][0]
+            .as_array()
+            .expect("a key list")
+            .iter()
+            .map(|key| {
+                let key: Pubkey = key.as_str().expect("a key").parse().expect("a base58 key");
+                let owner_a = Pubkey::new_from_array(OWNER_A).to_string();
+                let (owner, lamports, data) = match key.to_bytes()[0] {
+                    3 | 8 => (owner_a, 6, "aGk="),
+                    4 => (Pubkey::new_from_array(OWNER_B).to_string(), 6, "aGk="),
+                    5 => (owner_a, 5, "aGk="),
+                    7 => (owner_a, 6, "aA=="),
+                    _ => ("bad".to_string(), 6, "aGk="),
+                };
+
+                format!(
+                    r#"{{"lamports":{lamports},"data":["{data}","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}"#
+                )
+            })
+            .collect();
+
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{}]}}}}"#,
+            entries.join(",")
+        ))
+    }
+
+    fn keyed(keys: impl IntoIterator<Item = [u8; 32]>) -> Filters {
+        Filters::new(HashMap::from([(
+            "keyed".to_string(),
+            Prefilter::builder()
+                .accounts(keys)
+                .account_cuckoo([[8; 32], [3; 32]])
+                .account_owners([OWNER_A])
+                .account_filters([
+                    AccountFilter::Lamports(LamportsCmp::Gt(5)),
+                    AccountFilter::DataSize(2),
+                ])
+                .build()
+                .expect("keyed filter should build"),
+        )]))
+    }
+
+    let endpoint = serve(answer_by_key).await;
+    let source = source_at(endpoint, 5);
+    let (tx, mut rx) = mpsc::channel(8);
+
+    let result = source
+        .connect(SourceContext::new(
+            keyed([[3; 32], [4; 32], [5; 32], [7; 32]]),
+            tx,
+        ))
+        .await;
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    let mut keys = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        let Some(UpdateOneof::Account(account)) = update.expect("no status").update_oneof else {
+            panic!("expected an account update");
+        };
+        keys.push(account.account.expect("account info").pubkey);
+    }
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![vec![3; 32], vec![8; 32]],
+        "only the accounts that pass, cuckoo key included"
+    );
+
+    // An owner that does not parse fails the run, even though owners are set.
+    let (tx, _rx) = mpsc::channel(8);
+    let result = source
+        .connect(SourceContext::new(keyed([[6; 32]]), tx))
+        .await;
+
+    let Err(shipstern::Error::Other(err)) = result else {
+        panic!("expected a connect error, got {result:?}");
+    };
+    assert!(
+        err.to_string().contains("Failed to parse owner bad"),
+        "got {err}"
+    );
+}
+
+/// 101 keys need two `getMultipleAccounts` calls, of 100 keys and 1 key, in any key order. A reply
+/// has one entry per key, `null` first when it has 100, and its context slot is 700 + key count.
+#[tokio::test]
+async fn keys_past_one_chunk_fetch_every_chunk() {
+    fn answer_per_key(body: &str) -> Option<String> {
+        let request: serde_json::Value = serde_json::from_str(body).expect("JSON request");
+        let keys = request["params"][0].as_array().expect("a key list");
+        let owner = Pubkey::new_from_array(OWNER_A);
+        let entries: Vec<String> = (0..keys.len())
+            .map(|i| {
+                if i == 0 && keys.len() > 1 {
+                    return "null".to_string();
+                }
+
+                format!(
+                    r#"{{"lamports":5,"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}"#
+                )
+            })
+            .collect();
+
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{}}},"value":[{}]}}}}"#,
+            700 + keys.len(),
+            entries.join(",")
+        ))
+    }
+
+    let endpoint = serve(answer_per_key).await;
+    let (tx, mut rx) = mpsc::channel(128);
+    let filters = Filters::new(HashMap::from([(
+        "keys".to_string(),
+        Prefilter::builder()
+            .accounts((1..=101_u8).map(|i| [i; 32]))
+            .build()
+            .expect("account key filter should build"),
+    )]));
+
+    let result = source_at(endpoint, 5)
+        .connect(SourceContext::new(filters, tx))
+        .await;
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    let mut slots = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        let Some(UpdateOneof::Account(account)) = update.expect("no status").update_oneof else {
+            panic!("expected an account update");
+        };
+        slots.push(account.slot);
+    }
+    assert_eq!(slots.len(), 100, "every key but the null one");
+    assert!(
+        slots.contains(&800) && slots.contains(&701),
+        "both chunks: {slots:?}"
+    );
+}
+
+/// The reply is an error unless `getProgramAccounts` carries the data size, and the memcmp offset
+/// and bytes as base58, decoded from base64 text. The mock does not filter, so the client must
+/// drop the first account, which has 1 byte, and send the next.
+#[tokio::test]
+async fn data_filters_go_to_the_server_with_memcmp_bytes_as_base58() {
+    use shipstern_core::{AccountFilter, LamportsCmp, MemcmpData};
+
+    fn answer_filtered(body: &str) -> Option<String> {
+        if !body.contains(r#"{"dataSize":2}"#)
+            || !body.contains(r#""offset":1"#)
+            || !body.contains(r#""bytes":"2p""#)
+        {
+            return Some(
+                r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"want the data filters"}}"#
+                    .to_string(),
+            );
+        }
+
+        let owner = Pubkey::new_from_array(OWNER_A);
+        let short = format!(
+            r#"{{"pubkey":"{}","account":{{"lamports":5,"data":["aQ==","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":1}}}}"#,
+            Pubkey::new_from_array([4; 32])
+        );
+
+        Some(reply_at_context_slot(&[
+            short,
+            account_entry(&owner.to_string()),
+        ]))
+    }
+
+    let endpoint = serve(answer_filtered).await;
+    let (tx, mut rx) = mpsc::channel(4);
+    let filters = Filters::new(HashMap::from([(
+        "filtered".to_string(),
+        Prefilter::builder()
+            .account_owners([OWNER_A])
+            // `false` matches, since RPC accounts carry no signature.
+            .account_nonempty_txn_signature(false)
+            .account_filters([
+                AccountFilter::DataSize(2),
+                AccountFilter::Memcmp {
+                    offset: 1,
+                    data: MemcmpData::Base64("aQ==".to_string()),
+                },
+                AccountFilter::Lamports(LamportsCmp::Eq(5)),
+            ])
+            .build()
+            .expect("owner and data filters should build"),
+    )]));
+
+    let result = source_at(endpoint, 5)
+        .connect(SourceContext::new(filters, tx))
+        .await;
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(Ok(_))),
+        "the account passes every filter"
+    );
+    assert!(rx.try_recv().is_err(), "the 1-byte account fails");
+}
+
+/// `Lamports` has no RPC form, so on the owner path only the client check drops this account. A
+/// prefilter that requires a signature gets nothing, since RPC accounts carry none.
+#[tokio::test]
+async fn owner_accounts_must_pass_the_client_filters() {
+    use shipstern_core::{AccountFilter, LamportsCmp};
+
+    let endpoint = serve(answer_one_account).await;
+    let (tx, mut rx) = mpsc::channel(4);
+    let filters = Filters::new(HashMap::from([
+        (
+            "f".to_string(),
+            Prefilter::builder()
+                .account_owners([OWNER_A])
+                .account_filters([AccountFilter::Lamports(LamportsCmp::Gt(5))])
+                .build()
+                .expect("owner and lamports filter should build"),
+        ),
+        (
+            "signed".to_string(),
+            Prefilter::builder()
+                .account_owners([OWNER_A])
+                .account_nonempty_txn_signature(true)
+                .build()
+                .expect("owner and signature filter should build"),
+        ),
+    ]));
+
+    let result = source_at(endpoint, 5)
+        .connect(SourceContext::new(filters, tx))
+        .await;
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    assert!(
+        rx.try_recv().is_err(),
+        "lamports 5 fails Gt(5), and no signature"
+    );
+}
+
+#[test]
+fn token_account_state_goes_to_the_server() {
+    use shipstern_core::AccountFilter;
+    use solana_client::rpc_filter::RpcFilterType;
+
+    assert_eq!(
+        super::rpc_filter(&AccountFilter::TokenAccountState(true)),
+        Some(RpcFilterType::TokenAccountState)
+    );
+}
+
+/// The first entry of the reply is `null`, and each other account carries lamports equal to the
+/// first byte of its key, so a shifted pairing shows in any key order.
+#[tokio::test]
+async fn a_null_entry_keeps_the_key_pairing() {
+    fn answer_by_first_byte(body: &str) -> Option<String> {
+        let request: serde_json::Value = serde_json::from_str(body).expect("JSON request");
+        let owner = Pubkey::new_from_array(OWNER_A);
+        let entries: Vec<String> = request["params"][0]
+            .as_array()
+            .expect("a key list")
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                if i == 0 {
+                    return "null".to_string();
+                }
+
+                let key: Pubkey = key.as_str().expect("base58 key").parse().expect("key");
+                let first = key.to_bytes()[0];
+                format!(
+                    r#"{{"lamports":{first},"data":["aGk=","base64"],"owner":"{owner}","executable":false,"rentEpoch":0,"space":2}}"#
+                )
+            })
+            .collect();
+
+        Some(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"context":{{"slot":{CONTEXT_SLOT}}},"value":[{}]}}}}"#,
+            entries.join(",")
+        ))
+    }
+
+    let endpoint = serve(answer_by_first_byte).await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let filters = Filters::new(HashMap::from([(
+        "keys".to_string(),
+        Prefilter::builder()
+            .accounts([[1_u8; 32], [2; 32], [3; 32]])
+            .build()
+            .expect("account key filter should build"),
+    )]));
+
+    let result = source_at(endpoint, 5)
+        .connect(SourceContext::new(filters, tx))
+        .await;
+
+    assert!(
+        matches!(result, Ok(SourceExitStatus::Completed)),
+        "got {result:?}"
+    );
+    let mut seen = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        let Some(UpdateOneof::Account(account)) = update.expect("no status").update_oneof else {
+            panic!("expected an account update");
+        };
+        let info = account.account.expect("account info");
+        seen.push((info.pubkey[0], info.lamports));
+    }
+    assert_eq!(seen.len(), 2, "every key but the null one: {seen:?}");
+    assert!(
+        seen.iter()
+            .all(|&(key, lamports)| u64::from(key) == lamports),
+        "each key keeps its own account: {seen:?}"
     );
 }
