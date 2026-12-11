@@ -15,13 +15,9 @@ use shipstern::{
 use shipstern_core::CommitmentLevel;
 use shipstern_yellowstone_grpc_source::YellowstoneGrpcConfig;
 use tokio::sync::mpsc::Sender;
-use yellowstone_grpc_client::GeyserGrpcClient;
-use yellowstone_grpc_proto::{
-    geyser::{
-        subscribe_update::UpdateOneof, SlotStatus, SubscribeRequest,
-        SubscribeRequestFilterBlocksMeta, SubscribeRequestFilterEntry, SubscribeUpdate,
-    },
-    tonic::transport::ClientTlsConfig,
+use yellowstone_grpc_proto::geyser::{
+    subscribe_update::UpdateOneof, SlotStatus, SubscribeRequest, SubscribeRequestFilterBlocksMeta,
+    SubscribeRequestFilterEntry, SubscribeUpdate,
 };
 
 use crate::{fixtures::FixtureWriter, types::CoordinatorInput};
@@ -166,15 +162,7 @@ impl SourceTrait for CoordinatorSource {
             .source_label
             .as_deref()
             .unwrap_or("CoordinatorSource");
-        let timeout = Duration::from_secs(config.timeout);
-
-        let builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
-            .x_token(config.x_token.clone())?
-            .max_decoding_message_size(config.max_decoding_message_size.unwrap_or(usize::MAX))
-            .accept_compressed(config.accept_compression.unwrap_or_default().into())
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .tls_config(ClientTlsConfig::new().with_native_roots())?;
+        let builder = config.client_builder()?;
 
         // Neither reconnect mode fits. Slot resume needs confirmed or finalized, but the
         // coordinator runs at processed where a slot can have several banks. The client's
