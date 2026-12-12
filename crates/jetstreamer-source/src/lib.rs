@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use async_trait::async_trait;
@@ -11,7 +14,10 @@ use shipstern::{
     Error as ShipsternError,
 };
 use shipstern_core::Filters;
-use tokio::sync::{broadcast, mpsc, mpsc::Sender};
+use tokio::{
+    sync::{broadcast, broadcast::error::RecvError, mpsc, mpsc::Sender},
+    task::JoinHandle,
+};
 use tracing::{debug, error, info};
 use yellowstone_grpc_proto::{
     geyser::{
@@ -168,6 +174,11 @@ struct ShipsternStreamHandler {
     // Upstream sends a slot's entries on one thread before its block, so the
     // slot alone is a sufficient key.
     entry_buffer: Mutex<HashMap<u64, Vec<EntryData>>>,
+    // The firehose retries a failed callback with no limit, so a closed `tx`
+    // has to stop it through its shutdown signal.
+    shutdown: broadcast::Sender<()>,
+    // A failed side-channel send stops the firehose before the range ends.
+    side_channel_closed: AtomicBool,
 }
 
 impl ShipsternStreamHandler {
@@ -204,7 +215,25 @@ impl ShipsternStreamHandler {
             transaction_matches,
             wants_entries,
             entry_buffer: Mutex::new(HashMap::new()),
+            shutdown: broadcast::channel(1).0,
+            side_channel_closed: AtomicBool::new(false),
         }
+    }
+
+    /// The source's exit status, from the firehose result and what the callbacks saw.
+    fn exit_status<E: std::fmt::Debug>(
+        &self,
+        result: Result<(), (E, u64)>,
+        start_slot: u64,
+        end_slot: u64,
+    ) -> Result<SourceExitStatus, Error> {
+        exit_status(
+            self.tx.is_closed(),
+            self.side_channel_closed.load(Ordering::Relaxed),
+            result,
+            start_slot,
+            end_slot,
+        )
     }
 
     fn precalculate_filters(filters: &Filters) -> FilterMatches {
@@ -249,7 +278,8 @@ impl ShipsternStreamHandler {
     }
 
     /// Wrap `update_oneof` in a [`SubscribeUpdate`] addressed to `filters` and
-    /// hand it to the runtime, mapping a closed channel to [`Error::ChannelSend`].
+    /// hand it to the runtime. A closed channel returns [`Error::ChannelSend`] and
+    /// signals the firehose to stop.
     async fn send(
         &self,
         filters: Vec<String>,
@@ -264,6 +294,8 @@ impl ShipsternStreamHandler {
         };
 
         self.tx.send(Ok(update)).await.map_err(|e| {
+            let _ = self.shutdown.send(());
+
             let error_msg = format!("Failed to send update: {}", e);
             error!("{}", error_msg);
             Box::new(Error::ChannelSend(error_msg)) as SharedError
@@ -437,6 +469,9 @@ impl ShipsternStreamHandler {
                         .send(PossibleLeaderSkippedEvent { slot })
                         .await
                         .map_err(|e| {
+                            self.side_channel_closed.store(true, Ordering::Relaxed);
+                            let _ = self.shutdown.send(());
+
                             let error_msg =
                                 format!("Failed to send possible leader-skipped slot: {}", e);
                             error!("{}", error_msg);
@@ -557,7 +592,8 @@ pub struct JetstreamSourceConfig {
     #[serde(default = "default_stats_interval_slots")]
     pub stats_interval_slots: u64,
 
-    /// Optional side channel for `PossibleLeaderSkipped` events.
+    /// Optional side channel for `PossibleLeaderSkipped` events. Keep the receiver until `connect`
+    /// returns: a send to a dropped receiver stops the firehose, and `connect` returns an error.
     #[serde(skip)]
     #[arg(skip)]
     pub possible_leader_skipped_tx: Option<mpsc::Sender<PossibleLeaderSkippedEvent>>,
@@ -696,12 +732,13 @@ impl SourceTrait for JetstreamSource {
             );
         }
 
-        if let Err(e) = Self::stream_loop(config, filters, tx).await {
-            error!(error = %e, "Jetstream streaming failed");
-            return Err(e.into());
+        match Self::stream_loop(config, filters, tx).await {
+            Ok(status) => Ok(status),
+            Err(e) => {
+                error!(error = %e, "Jetstream streaming failed");
+                Err(e.into())
+            },
         }
-
-        Ok(SourceExitStatus::Completed)
     }
 }
 
@@ -747,7 +784,7 @@ impl JetstreamSource {
         config: JetstreamSourceConfig,
         filters: Filters,
         tx: Sender<Result<SubscribeUpdate, yellowstone_grpc_proto::tonic::Status>>,
-    ) -> Result<(), Error> {
+    ) -> Result<SourceExitStatus, Error> {
         let (start_slot, end_slot) = config.range.to_slot_range().map_err(|e| {
             Error::SlotRangeResolution(format!(
                 "Failed to resolve slot range from config {:?}: {}",
@@ -793,9 +830,27 @@ impl JetstreamSource {
             None
         };
 
-        // A signal broadcast before this subscribe is lost, so a shutdown sent
-        // while the source is still starting up does not stop the replay.
-        let shutdown_signal = config.shutdown_signal_tx.as_ref().map(|tx| tx.subscribe());
+        let shutdown_signal = handler.shutdown.subscribe();
+
+        // The guard signals on every exit, so the firehose must not get the caller's channel.
+        // A signal sent before firehose() resubscribes is lost, so keep forwarding for a re-send.
+        let forwarder = config.shutdown_signal_tx.as_ref().map(|tx| {
+            let mut caller_signal = tx.subscribe();
+            let shutdown = handler.shutdown.clone();
+
+            tokio::spawn(async move {
+                while let Ok(()) | Err(RecvError::Lagged(_)) = caller_signal.recv().await {
+                    let _ = shutdown.send(());
+                }
+            })
+        });
+
+        // The runtime aborts this task, but the firehose workers and the forwarder are
+        // detached tasks. Stop them when this future drops.
+        let _stop_workers = ShutdownOnDrop {
+            shutdown: handler.shutdown.clone(),
+            forwarder,
+        };
 
         // `stats_interval_slots == 0` disables stats, which also avoids upstream's
         // unguarded `slot % interval`.
@@ -834,36 +889,77 @@ impl JetstreamSource {
             None::<jetstreamer_firehose::firehose::OnRewardFn>,
             None::<OnErrorFn>,
             stats_tracking,
-            shutdown_signal,
+            Some(shutdown_signal),
         )
         .await;
 
-        if let Err((error, slot)) = result {
-            let error_msg = format!("{:?}", error);
-            if error_msg.contains("incomplete frame") {
-                error!(
-                    slot,
-                    error = %error_msg,
-                    "Corrupted CAR file detected"
-                );
-                return Err(Error::Jetstreamer(format!(
-                    "Corrupted data at slot {}: {}. Try a different epoch or slot range.",
-                    slot, error_msg
-                )));
-            } else {
-                return Err(Error::Jetstreamer(format!(
-                    "Firehose error at slot {}: {:?}",
-                    slot, error
-                )));
-            }
+        handler.exit_status(result, start_slot, end_slot)
+    }
+}
+
+/// Sends the firehose shutdown signal and stops the forwarder when it is dropped.
+struct ShutdownOnDrop {
+    shutdown: broadcast::Sender<()>,
+    forwarder: Option<JoinHandle<()>>,
+}
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(());
+
+        if let Some(forwarder) = &self.forwarder {
+            forwarder.abort();
+        }
+    }
+}
+
+/// Map the firehose result to the source's exit status. A closed receiver means the runtime
+/// stopped, so it wins over the firehose result. A closed side channel cut the range short,
+/// so the run fails.
+fn exit_status<E: std::fmt::Debug>(
+    receiver_closed: bool,
+    side_channel_closed: bool,
+    result: Result<(), (E, u64)>,
+    start_slot: u64,
+    end_slot: u64,
+) -> Result<SourceExitStatus, Error> {
+    if receiver_closed {
+        info!("Receiver dropped, Jetstream replay stopped");
+
+        return Ok(SourceExitStatus::ReceiverDropped);
+    }
+
+    if side_channel_closed {
+        return Err(Error::ChannelSend(
+            "possible_leader_skipped_tx receiver dropped before the range ended".to_owned(),
+        ));
+    }
+
+    if let Err((error, slot)) = result {
+        let error_msg = format!("{:?}", error);
+        if error_msg.contains("incomplete frame") {
+            error!(
+                slot,
+                error = %error_msg,
+                "Corrupted CAR file detected"
+            );
+            return Err(Error::Jetstreamer(format!(
+                "Corrupted data at slot {}: {}. Try a different epoch or slot range.",
+                slot, error_msg
+            )));
         }
 
-        info!(
-            start_slot,
-            end_slot, "Jetstream historical replay completed successfully"
-        );
-        Ok(())
+        return Err(Error::Jetstreamer(format!(
+            "Firehose error at slot {}: {:?}",
+            slot, error
+        )));
     }
+
+    info!(
+        start_slot,
+        end_slot, "Jetstream historical replay completed successfully"
+    );
+    Ok(SourceExitStatus::Completed)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1168,42 +1264,78 @@ slot-end = 2000
     }
 
     #[tokio::test]
-    async fn shutdown_signal_round_trip_through_config() {
-        // Mirrors how `connect()` consumes the channel: store a `Sender` on
-        // the config, then `.subscribe()` to get a `Receiver` at the firehose
-        // call site. Broadcasts must reach the receiver.
-        let (shutdown_tx, _) = broadcast::channel::<()>(1);
-        let config = JetstreamSourceConfig {
-            archive_url: "https://api.old-faithful.net".to_string(),
-            range: SlotRangeConfig {
-                slot_start: Some(1000),
-                slot_end: Some(2000),
-                epoch: None,
-            },
-            threads: 4,
-            network: "mainnet".to_string(),
-            compact_index_base_url: "https://files.old-faithful.net".to_string(),
-            network_capacity_mb: 1000,
-            sequential: false,
-            reverse: false,
-            buffer_window_bytes: None,
-            stats_interval_slots: 10_000,
-            possible_leader_skipped_tx: None,
-            shutdown_signal_tx: Some(shutdown_tx.clone()),
-        };
+    async fn a_closed_receiver_signals_shutdown() {
+        use shipstern_core::{BlockMetaPrefilter, Prefilter};
 
-        // Config must remain Clone — `broadcast::Sender` is Clone, so the
-        // outer derive should still hold. Compile-time check; the runtime
-        // assertion confirms the cloned Sender points at the same channel.
-        let config_cloned = config.clone();
-        let mut rx = config_cloned
-            .shutdown_signal_tx
-            .as_ref()
-            .expect("sender present")
-            .subscribe();
+        let filters = filters_with("wants-block-meta", Prefilter {
+            block_meta: Some(BlockMetaPrefilter {}),
+            ..Prefilter::default()
+        });
+        let (updates_tx, updates_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, None, filters);
+        let mut shutdown = handler.shutdown.subscribe();
+        drop(updates_rx);
 
-        shutdown_tx.send(()).expect("at least one receiver");
-        rx.recv().await.expect("broadcast delivered");
+        let result = handler.process_block(sample_block()).await;
+
+        assert!(result.is_err(), "the closed channel fails the callback");
+        assert!(
+            shutdown.try_recv().is_ok(),
+            "the firehose is told to stop, or it retries the callback with no limit"
+        );
+    }
+
+    /// A dropped side-channel receiver stops the firehose and fails the run.
+    #[tokio::test]
+    async fn a_closed_side_channel_signals_shutdown() {
+        let (updates_tx, _updates_rx) = mpsc::channel(4);
+        let (skipped_tx, skipped_rx) = mpsc::channel(1);
+        drop(skipped_rx);
+        let handler = ShipsternStreamHandler::new(
+            updates_tx,
+            Some(skipped_tx),
+            Filters::new(std::collections::HashMap::new()),
+        );
+        let mut shutdown = handler.shutdown.subscribe();
+
+        let result = handler
+            .process_block(BlockData::PossibleLeaderSkipped { slot: 7 })
+            .await;
+
+        assert!(result.is_err(), "the send fails");
+        assert!(shutdown.try_recv().is_ok(), "the firehose is told to stop");
+        // The firehose returns Ok(()) after a shutdown (jetstreamer-firehose e522a67).
+        assert!(
+            handler.exit_status::<&str>(Ok(()), 0, 10).is_err(),
+            "a cut-short replay must not exit as Completed"
+        );
+    }
+
+    #[test]
+    fn a_closed_receiver_exits_with_receiver_dropped() {
+        assert!(matches!(
+            exit_status::<&str>(true, false, Ok(()), 0, 10),
+            Ok(SourceExitStatus::ReceiverDropped)
+        ));
+        assert!(matches!(
+            exit_status::<&str>(false, false, Ok(()), 0, 10),
+            Ok(SourceExitStatus::Completed)
+        ));
+        assert!(exit_status(false, false, Err(("boom", 7)), 0, 10).is_err());
+        assert!(
+            matches!(
+                exit_status(true, false, Err(("boom", 7)), 0, 10),
+                Ok(SourceExitStatus::ReceiverDropped)
+            ),
+            "a closed receiver wins over a firehose error"
+        );
+        assert!(
+            matches!(
+                exit_status::<&str>(true, true, Ok(()), 0, 10),
+                Ok(SourceExitStatus::ReceiverDropped)
+            ),
+            "a closed receiver wins over a closed side channel"
+        );
     }
 
     #[tokio::test]

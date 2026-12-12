@@ -15,7 +15,8 @@ use tokio::{
     time::Instant,
 };
 use yellowstone_grpc_client::{
-    Backoff, Disconnected, GeyserGrpcClient, ReconnectConfig, ReconnectEvent, SubscribeRequestSink,
+    Backoff, Disconnected, GeyserGrpcBuilder, GeyserGrpcBuilderError, GeyserGrpcClient,
+    ReconnectConfig, ReconnectEvent, SubscribeRequestSink,
 };
 use yellowstone_grpc_proto::{
     geyser::{subscribe_update::UpdateOneof, SubscribeRequest, SubscribeUpdate},
@@ -64,14 +65,14 @@ const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const SLOT_RESUME_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Yellowstone connection configuration.
-#[derive(Debug, clap::Args, serde::Deserialize, Clone)]
+#[derive(clap::Args, serde::Deserialize, Clone)]
 #[serde(rename_all = "kebab-case")]
 pub struct YellowstoneGrpcConfig {
     /// The endpoint of the Yellowstone server.
     #[arg(long, env)]
     pub endpoint: String,
     /// The token to use for authentication.
-    #[arg(long, env)]
+    #[arg(long, env, hide_env_values = true)]
     pub x_token: Option<String>,
     /// The timeout for the connection.
     #[arg(long, env, default_value_t = 120)]
@@ -124,6 +125,38 @@ pub struct YellowstoneGrpcConfig {
     pub reconnect_max_retries: Option<u32>,
 }
 
+// Written by hand so a `{config:?}` never prints the token.
+impl std::fmt::Debug for YellowstoneGrpcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No `..`, so a new field does not compile until it is listed here.
+        let Self {
+            endpoint,
+            x_token,
+            timeout,
+            commitment_level,
+            from_slot,
+            accounts_data_slice,
+            max_decoding_message_size,
+            accept_compression,
+            auto_reconnect,
+            reconnect_max_retries,
+        } = self;
+
+        f.debug_struct("YellowstoneGrpcConfig")
+            .field("endpoint", endpoint)
+            .field("x_token", &x_token.as_ref().map(|_| "<redacted>"))
+            .field("timeout", timeout)
+            .field("commitment_level", commitment_level)
+            .field("from_slot", from_slot)
+            .field("accounts_data_slice", accounts_data_slice)
+            .field("max_decoding_message_size", max_decoding_message_size)
+            .field("accept_compression", accept_compression)
+            .field("auto_reconnect", auto_reconnect)
+            .field("reconnect_max_retries", reconnect_max_retries)
+            .finish()
+    }
+}
+
 impl YellowstoneGrpcConfig {
     /// Check the settings the server would refuse the whole subscription over, so a
     /// bad data-slice window fails at startup instead of on subscribe.
@@ -156,6 +189,28 @@ impl YellowstoneGrpcConfig {
     pub fn reconnect_config(&self) -> Option<ReconnectConfig> {
         self.backoff()
             .map(|backoff| ReconnectConfig::default().with_backoff(backoff))
+    }
+
+    ///
+    /// A client builder with this config's endpoint, token, limits, timeouts, TLS and
+    /// HTTP/2 keepalive.
+    ///
+    /// # Errors
+    /// This function returns an error if the endpoint, the token or the TLS config is invalid.
+    ///
+    pub fn client_builder(&self) -> Result<GeyserGrpcBuilder, GeyserGrpcBuilderError> {
+        let timeout = Duration::from_secs(self.timeout);
+
+        GeyserGrpcClient::build_from_shared(self.endpoint.clone())?
+            .x_token(self.x_token.clone())?
+            .max_decoding_message_size(self.max_decoding_message_size.unwrap_or(usize::MAX))
+            .accept_compressed(self.accept_compression.unwrap_or_default().into())
+            .connect_timeout(timeout)
+            .timeout(timeout)
+            .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .tls_config(ClientTlsConfig::new().with_native_roots())
     }
 
     /// The retry budget and delays both reconnect modes use. `None` when auto-reconnect
@@ -325,17 +380,7 @@ async fn open_stream(
     mode: ReconnectMode,
     request: SubscribeRequest,
 ) -> Result<(SubscribeRequestSink, UpdateStream), ShipsternError> {
-    let timeout = Duration::from_secs(config.timeout);
-    let mut builder = GeyserGrpcClient::build_from_shared(config.endpoint.clone())?
-        .x_token(config.x_token.clone())?
-        .max_decoding_message_size(config.max_decoding_message_size.unwrap_or(usize::MAX))
-        .accept_compressed(config.accept_compression.unwrap_or_default().into())
-        .connect_timeout(timeout)
-        .timeout(timeout)
-        .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
-        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
-        .keep_alive_while_idle(true)
-        .tls_config(ClientTlsConfig::new().with_native_roots())?;
+    let mut builder = config.client_builder()?;
 
     if mode == ReconnectMode::BankReplay
         && let Some(reconnect_config) = config.reconnect_config()
@@ -1765,5 +1810,36 @@ mod tests {
             "exit: {:?}",
             run.exit
         );
+    }
+
+    /// `{config:?}` shows that a token is set, never its value.
+    #[test]
+    fn debug_hides_the_token() {
+        let config = config_from(
+            r#"
+            endpoint = "https://example.rpcpool.com"
+            x-token = "secret-token"
+            timeout = 60
+            "#,
+        );
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("secret-token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// The help text shows the env var name for the token, never its value.
+    #[test]
+    fn help_hides_the_token_value() {
+        use clap::Args;
+
+        let command = YellowstoneGrpcConfig::augment_args(clap::Command::new("test"));
+        let token = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "x_token")
+            .expect("the config has an x_token argument");
+
+        assert!(token.is_hide_env_values_set());
     }
 }

@@ -49,21 +49,51 @@ impl From<ShipsternCompressionEncoding> for CompressionEncoding {
     }
 }
 
-#[derive(Debug, Clone, Default, serde::Deserialize, clap::Args)]
+#[derive(Clone, Default, serde::Deserialize, clap::Args)]
 #[serde(rename_all = "kebab-case")]
 pub struct FumaroleConfig {
     /// The endpoint of the Yellowstone Fumarole server.
+    #[arg(long, env)]
     pub endpoint: String,
     /// The token to use for authentication.
+    #[arg(long, env, hide_env_values = true)]
     pub x_token: Option<String>,
     /// Name of the persistent subscriber to use
+    #[arg(long, env)]
     pub subscriber_name: String,
     /// Slot commitment level. Unset gives processed.
+    #[arg(long, env)]
     pub commitment_level: Option<CommitmentLevel>,
     /// max incoming decoded message size in bytes
+    #[arg(long, env)]
     pub max_decoding_message_size: Option<usize>,
     /// accepted compression encoding
+    #[arg(long, env)]
     pub accept_compression: Option<ShipsternCompressionEncoding>,
+}
+
+// Written by hand so a `{config:?}` never prints the token.
+impl std::fmt::Debug for FumaroleConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // No `..`, so a new field does not compile until it is listed here.
+        let Self {
+            endpoint,
+            x_token,
+            subscriber_name,
+            commitment_level,
+            max_decoding_message_size,
+            accept_compression,
+        } = self;
+
+        f.debug_struct("FumaroleConfig")
+            .field("endpoint", endpoint)
+            .field("x_token", &x_token.as_ref().map(|_| "<redacted>"))
+            .field("subscriber_name", subscriber_name)
+            .field("commitment_level", commitment_level)
+            .field("max_decoding_message_size", max_decoding_message_size)
+            .field("accept_compression", accept_compression)
+            .finish()
+    }
 }
 
 // fumarole-client 0.9 has no Default, so the struct literal must set the window fields it ignores.
@@ -219,5 +249,47 @@ mod tests {
             assert!(err.is::<yellowstone_fumarole_client::ConnectError>());
             assert!(rx.try_recv().is_err());
         });
+    }
+
+    /// `{config:?}` shows that a token is set, never its value.
+    #[test]
+    fn debug_hides_the_token() {
+        let config = FumaroleConfig {
+            x_token: Some("secret-token".to_string()),
+            ..FumaroleConfig::default()
+        };
+
+        let printed = format!("{config:?}");
+
+        assert!(!printed.contains("secret-token"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    /// Each field must be a flag. clap rejects a required positional after an optional one.
+    #[test]
+    fn a_cli_can_flatten_the_config() {
+        use clap::CommandFactory;
+
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            config: FumaroleConfig,
+        }
+
+        Cli::command().debug_assert();
+    }
+
+    /// The help text shows the env var name for the token, never its value.
+    #[test]
+    fn help_hides_the_token_value() {
+        use clap::Args;
+
+        let command = FumaroleConfig::augment_args(clap::Command::new("test"));
+        let token = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "x_token")
+            .expect("the config has an x_token argument");
+
+        assert!(token.is_hide_env_values_set());
     }
 }

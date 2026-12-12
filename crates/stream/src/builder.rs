@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use super::{
     config::{GrpcConfig, StreamConfig},
-    grpc::{Channels, GrpcHandler, Receiver},
+    grpc::{Channels, GrpcHandler, WeakSender},
     Server,
 };
 
@@ -34,9 +34,13 @@ pub enum BuilderError {
     Runtime(#[from] shipstern::builder::BuilderError),
 }
 
+/// Updates that each parser channel keeps for a slow client. A client that falls
+/// further behind gets a lag status.
+const CHANNEL_CAPACITY: usize = 16_384;
+
 /// Marker type for the [`StreamBuilder`] type.
 #[derive(Debug, Default)]
-pub struct StreamKind<'a>(Vec<&'a [u8]>, Channels<HashMap<String, Receiver>>);
+pub struct StreamKind<'a>(Vec<&'a [u8]>, Channels<HashMap<String, WeakSender>>);
 /// A builder for the [`Server`] type.
 #[derive(Default)]
 pub struct StreamBuilder<'a>(Builder<StreamKind<'a>>);
@@ -78,16 +82,18 @@ impl<'a> StreamBuilder<'a> {
         let res = self.0.try_mutate(|s| {
             use std::collections::hash_map::Entry;
 
-            // TODO: configure channel size
-            let (tx, rx) = broadcast::channel(64);
+            // Each client subscribes on its own. With no client the channel has no
+            // receiver, so the ring keeps no update.
+            let tx = broadcast::channel(CHANNEL_CAPACITY).0;
+            let weak = tx.downgrade();
 
             match s.extra.1.entry(parser.program_id()) {
                 Entry::Vacant(v) => {
-                    v.insert([(parser.id().into_owned(), rx)].into_iter().collect());
+                    v.insert([(parser.id().into_owned(), weak)].into_iter().collect());
                 },
                 Entry::Occupied(o) => match o.into_mut().entry(parser.id().into_owned()) {
                     Entry::Vacant(v) => {
-                        v.insert(rx);
+                        v.insert(weak);
                     },
                     Entry::Occupied(_) => {
                         return Err(BuilderError::DuplicateId(
