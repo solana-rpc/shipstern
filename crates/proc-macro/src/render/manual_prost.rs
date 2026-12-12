@@ -15,11 +15,14 @@ use crate::intermediate_representation::{
 /// which derives `prost::Oneof`. We implement Message by delegating to the Oneof methods
 /// (calling Oneof generated methods via `self.field_ident`).
 ///
+/// `tags` must be the oneof's variant tags; `merge_field` skips every other tag.
+///
 pub(super) fn manual_prost_message_impl(
     parent_ident: &syn::Ident,
     field_ident: &syn::Ident,
     mod_ident: &syn::Ident,
     oneof_ident: &syn::Ident,
+    tags: &[u32],
 ) -> TokenStream {
     quote! {
         impl ::core::fmt::Debug for #parent_ident {
@@ -42,6 +45,12 @@ pub(super) fn manual_prost_message_impl(
                 buf: &mut impl ::prost::bytes::Buf,
                 ctx: ::prost::encoding::DecodeContext,
             ) -> ::core::result::Result<(), ::prost::DecodeError> {
+                // A derived Message skips unknown tags; a derived Oneof::merge() panics on them.
+                // With only unknown tags the value stays as is, so decode gives the Default.
+                if !matches!(tag, #(#tags)|*) {
+                    return ::prost::encoding::skip_field(wire_type, tag, buf, ctx);
+                }
+
                 // Oneof::merge() requires `&mut Option<Self>`, so we wrap our non-Option
                 // field into Some, call merge, then unwrap back.
                 let mut opt = ::core::option::Option::Some(self.#field_ident.clone());
@@ -173,7 +182,7 @@ pub(super) fn manual_prost_oneof_impl(
             ) -> ::core::result::Result<(), ::prost::DecodeError> {
                 match tag {
                     #(#merge_arms,)*
-                    _ => unreachable!(concat!("invalid ", stringify!(#oneof_ident), " tag: {}"), tag),
+                    _ => ::prost::encoding::skip_field(wire_type, tag, buf, ctx),
                 }
             }
 

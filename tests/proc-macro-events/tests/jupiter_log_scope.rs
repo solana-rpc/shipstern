@@ -125,6 +125,42 @@ fn ignores_nested_goosefx_program_data_for_jupiter_swap_event() {
 }
 
 #[test]
+fn program_log_payloads_do_not_open_or_close_an_invocation() {
+    let encoded = swap_event_log_payload();
+    let logs = vec![
+        format!("Program {JUPITER_PROGRAM_ID} invoke [1]"),
+        "Program log: Swap success".to_string(),
+        "Program log: Transfer failed: insufficient funds".to_string(),
+        "Program log: Program X invoke [2]".to_string(),
+        format!("Program data: {encoded}"),
+        format!("Program {JUPITER_PROGRAM_ID} success"),
+    ];
+
+    let events = jupiter_regression::resolve_events_from_logs(&logs);
+    assert_eq!(
+        events.len(),
+        1,
+        "log payloads must not pop or push the invocation stack"
+    );
+}
+
+/// A called program logs `success` to fake its own close, so that Jupiter seems to log its event.
+#[test]
+fn forged_close_in_a_called_program_does_not_leak_its_event() {
+    let encoded = swap_event_log_payload();
+    let logs = vec![
+        format!("Program {JUPITER_PROGRAM_ID} invoke [1]"),
+        format!("Program {GOOSEFX_PROGRAM_ID} invoke [2]"),
+        "Program log: success".to_string(),
+        format!("Program data: {encoded}"),
+        format!("Program {GOOSEFX_PROGRAM_ID} success"),
+        format!("Program {JUPITER_PROGRAM_ID} success"),
+    ];
+
+    assert!(jupiter_regression::resolve_events_from_logs(&logs).is_empty());
+}
+
+#[test]
 fn parses_top_level_jupiter_program_data_for_swap_event() {
     let encoded = swap_event_log_payload();
     let logs = vec![
@@ -244,6 +280,40 @@ async fn event_enabled_parser_routes_instruction_errors_to_failed_topic() {
         event.data,
         bs58::encode(UNKNOWN_ROUTE_DISCRIMINATOR).into_string()
     );
+}
+
+/// After `Log truncated`, the log limit can drop invoke and close lines, so the parser keeps
+/// no log events from a later instruction.
+#[tokio::test]
+async fn event_enabled_parser_skips_log_events_after_an_earlier_log_truncated() {
+    let shared = Arc::new(InstructionShared {
+        log_messages: vec![
+            format!("Program {GOOSEFX_PROGRAM_ID} invoke [1]"),
+            "Log truncated".to_string(),
+            format!("Program {GOOSEFX_PROGRAM_ID} success"),
+            format!("Program {JUPITER_PROGRAM_ID} invoke [1]"),
+            format!("Program data: {}", swap_event_log_payload()),
+            format!("Program {JUPITER_PROGRAM_ID} success"),
+        ],
+        ..InstructionShared::default()
+    });
+    let ix = InstructionUpdate {
+        program: p(JUPITER_PROGRAM_ID),
+        accounts: Vec::new(),
+        data: ROUTE_DISCRIMINATOR.to_vec(),
+        shared,
+        inner: Vec::new(),
+        path: Path::new_single(1),
+        log_range: 3..6,
+    };
+
+    let output = jupiter_regression::InstructionParser
+        .parse(&ix)
+        .await
+        .expect("the instruction itself still parses");
+
+    assert!(output.instruction.is_some());
+    assert!(output.program_events.is_empty());
 }
 
 #[test]

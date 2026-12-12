@@ -17,12 +17,18 @@ type EnvelopedEvent<'a> = (
 
 pub fn event_parser(
     _program_name_camel: &CamelCaseString,
+    program_public_key: &str,
     events: &[codama_nodes::EventNode],
     has_instructions: bool,
     envelope: Option<&crate::parse::ProgramEnvelope>,
 ) -> TokenStream {
     let wrapper_ident = format_ident!("Events");
     let ev_mod = format_ident!("event");
+    // Same text as the `Pubkey` `Display` impl. An invalid key is a compile error elsewhere.
+    let program_id_base58 = bs58::decode(program_public_key)
+        .into_vec()
+        .map(|bytes| bs58::encode(bytes).into_string())
+        .unwrap_or_default();
 
     // Per-event parse helper functions
     // Resolved once from the validated pass so no codegen site re-decides it.
@@ -77,48 +83,18 @@ pub fn event_parser(
         ///
         /// Resolve events from this program's own `Program data:` log lines. Lines
         /// matching no discriminator are skipped, and nested CPI lines from other
-        /// programs are ignored even when their discriminators collide.
+        /// programs are ignored even when their discriminators collide. Lines after the
+        /// first `Log truncated` line are skipped, so pass logs that start at the first
+        /// line of the transaction, or `InstructionUpdate::event_log_messages()`.
         ///
         pub fn resolve_events_from_logs(
             logs: &[String],
         ) -> Vec<#wrapper_ident> {
-            const PREFIX: &str = "Program data: ";
-            const PROGRAM_PREFIX: &str = "Program ";
-
-            fn invoked_program(line: &str) -> Option<&str> {
-                let line = line.strip_prefix(PROGRAM_PREFIX)?;
-                let (program, _) = line.split_once(" invoke [")?;
-                Some(program)
-            }
-
-            fn closes_invocation(line: &str) -> bool {
-                line.starts_with(PROGRAM_PREFIX)
-                    && (line.ends_with(" success") || line.contains(" failed:"))
-            }
-
-            let target_program = ::shipstern_core::Pubkey::new(PROGRAM_ID).to_string();
-            let mut invocation_stack = Vec::<String>::new();
+            // Base58 text built at macro time, so no per-call encode.
+            const PROGRAM_ID_BASE58: &str = #program_id_base58;
             let mut events = Vec::new();
 
-            for line in logs {
-                if let Some(program) = invoked_program(line) {
-                    invocation_stack.push(program.to_owned());
-                    continue;
-                }
-
-                if closes_invocation(line) {
-                    invocation_stack.pop();
-                    continue;
-                }
-
-                let Some(encoded) = line.strip_prefix(PREFIX) else {
-                    continue;
-                };
-
-                if invocation_stack.last().map(String::as_str) != Some(target_program.as_str()) {
-                    continue;
-                }
-
+            for encoded in ::shipstern_core::log_messages::program_data(logs, PROGRAM_ID_BASE58) {
                 let Some(decoded) = shipstern_parser::base64::Engine::decode(
                     &shipstern_parser::base64::engine::general_purpose::STANDARD,
                     encoded.trim(),

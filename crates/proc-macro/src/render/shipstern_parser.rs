@@ -88,6 +88,7 @@ pub fn shipstern_parser(
     let event_parser = if has_events {
         crate::render::event_parser(
             &idl.program.name,
+            &idl.program.public_key,
             events,
             has_instructions,
             config.idl_envelope.as_ref(),

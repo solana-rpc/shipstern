@@ -386,7 +386,7 @@ fn extract_discriminator_info(
     let args_expr = has_args.then(|| {
         quote! {
             {
-                let mut slice: &[u8] = data.get(#end..).ok_or(ParseError::from("Missing args bytes"))?;
+                let mut slice: &[u8] = data.get(#end..).ok_or_else(|| ParseError::from("Missing args bytes"))?;
 
                 <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
                     .map_err(|e| ParseError::Other(e.into()))?
@@ -483,7 +483,7 @@ fn single_instruction_helper_fn(
                 // Deployed programs accept an instruction that leaves off a fixed-address
                 // account, so use that address rather than fail the instruction.
                 let Some(fixed) = fixed else {
-                    return quote! { #field_name: *accounts.get(#at).ok_or(ParseError::from(#error_msg))? };
+                    return quote! { #field_name: *accounts.get(#at).ok_or_else(|| ParseError::from(#error_msg))? };
                 };
 
                 quote! {
@@ -914,7 +914,7 @@ pub fn instruction_parser(
                     // both ways, so a log event that repeats a self-CPI event is skipped.
                     let mut matched = vec![false; program_events.len()];
 
-                    for event in resolve_events_from_logs(ix_update.log_messages()) {
+                    for event in resolve_events_from_logs(ix_update.event_log_messages()) {
                         let repeat = program_events
                             .iter()
                             .zip(matched.iter_mut())
