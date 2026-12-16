@@ -250,13 +250,15 @@ pub(crate) fn transaction_matches(filter: &TransactionPrefilter, txn: &Transacti
     let no_include =
         filter.accounts_include.is_empty() && filter.cuckoo_accounts_include.is_empty();
     let included = no_include
-        || keys().any(|k| {
-            filter.accounts_include.contains(&k) || filter.cuckoo_accounts_include.contains(&k)
-        });
+        || (!filter.accounts_include.is_empty()
+            && keys().any(|k| filter.accounts_include.contains(&k)))
+        || (!filter.cuckoo_accounts_include.is_empty()
+            && keys().any(|k| filter.cuckoo_accounts_include.contains(&k)));
 
     included
         && filter.accounts_required.iter().all(has)
-        && !keys().any(|k| filter.accounts_exclude.contains(&k))
+        && (filter.accounts_exclude.is_empty()
+            || !keys().any(|k| filter.accounts_exclude.contains(&k)))
 }
 
 #[cfg(test)]
