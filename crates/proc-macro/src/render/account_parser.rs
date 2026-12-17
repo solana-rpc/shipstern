@@ -51,6 +51,9 @@ fn discriminator_consts(
     })
 }
 
+/// The proto field tag of the account at `index`. The `.proto` schema uses it too.
+pub(super) fn account_tag(index: usize) -> u32 { (index + 1) as u32 }
+
 ///
 /// Build the *account parser* for a program.
 ///
@@ -120,8 +123,9 @@ pub fn account_parser(
 
     let parser_error_msg = format!("Unknown account for program {}", program_name);
 
-    let oneof_variants = accounts.iter().enumerate().map(|(i, account)| {
-        let tag = (i + 1) as u32;
+    let account_tags: Vec<u32> = (0..accounts.len()).map(account_tag).collect();
+
+    let oneof_variants = accounts.iter().zip(&account_tags).map(|(account, &tag)| {
         let account_ident = format_ident!("{}", crate::utils::to_pascal_case(&account.name));
 
         if cfg!(feature = "proto") {
@@ -378,6 +382,7 @@ pub fn account_parser(
                 &account_field,
                 &account_mod_ident,
                 &account_enum,
+                &account_tags,
             )
         } else {
             quote! {}

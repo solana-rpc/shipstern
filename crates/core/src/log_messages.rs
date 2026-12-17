@@ -105,6 +105,68 @@ fn invoked_program(line: &str) -> Option<Pubkey> {
         .ok()
 }
 
+///
+/// The `Program data:` payloads that `program` logs in its own frames. `program` is the base58
+/// text that the `Pubkey` `Display` impl writes; debug builds panic on other text. A payload from
+/// another program that it calls is skipped, and `Program log:` text never opens or closes a
+/// frame.
+/// The scan stops at a `Log truncated` line: Agave writes it where the log limit first drops
+/// a line, and invoke or close lines after it can be missing. For the same reason, `logs` must
+/// not start after such a line. [`InstructionUpdate::event_log_messages`] is empty for an
+/// instruction that does. Agave joins the base64 parts of one payload with a space
+/// ([`stable_log.rs`](https://github.com/anza-xyz/agave/blob/a203300045b405f86c9c84308b2eae76af69ac3b/program-runtime/src/stable_log.rs#L20-L61)).
+///
+/// Example output:
+///
+/// ```rust, ignore
+/// // Program PROG invoke [1]
+/// // Program data: AQID
+/// // Program OTHER invoke [2]
+/// // Program data: BAUG
+/// // Program OTHER success
+/// // Log truncated
+/// // Program data: BwgJ
+/// assert_eq!(program_data(&logs, "PROG"), ["AQID"]);
+/// ```
+///
+#[must_use]
+pub fn program_data<'a>(logs: &'a [String], program: &str) -> Vec<&'a str> {
+    debug_assert!(
+        bs58::decode(program)
+            .into_vec()
+            .is_ok_and(|key| key.len() == 32),
+        "program must be the base58 text of a 32-byte key",
+    );
+
+    // One entry per open frame: true when `program` owns it.
+    let mut frames = Vec::new();
+    let mut payloads = Vec::new();
+
+    for line in logs {
+        if line == "Log truncated" {
+            break;
+        }
+
+        match classify_log_line(line) {
+            // Agave prints the id from a Pubkey, so a text match is a key match. Any other id
+            // still opens a frame for its close line to pop.
+            LogLineKind::Invoke => frames.push(line.split(' ').nth(1) == Some(program)),
+            LogLineKind::Close => {
+                frames.pop();
+            },
+            LogLineKind::Other => {
+                if let Some(payload) = line.strip_prefix("Program data: ")
+                    && frames.last().copied() == Some(true)
+                {
+                    payloads.push(payload);
+                }
+            },
+        }
+    }
+
+    payloads
+}
+
 /// Recursively assign log lines to an instruction and its inner instructions.
 ///
 /// `invoke_pos` must be the index of the invoke line of `ix`. Returns the new cursor position
@@ -774,6 +836,196 @@ mod tests {
         assert_eq!(outer[0].log_range, 0..2);
         assert!(outer[1].log_messages().is_empty());
         assert!(outer[2].log_messages().is_empty());
+    }
+
+    /// The log limit dropped a called program's `invoke [2]` line but kept its shorter data
+    /// line, so the payload sits in the caller's frame.
+    #[test]
+    fn program_data_stops_at_log_truncated() {
+        let logs = log_lines(&[
+            "Program P1 invoke [1]",
+            "Log truncated",
+            "Program data: AQIDBAUGBwgJCgsM",
+        ]);
+
+        assert!(program_data(&logs, &KeyBytes::<32>::new([1; 32]).to_string()).is_empty());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "base58 text of a 32-byte key")]
+    fn program_data_rejects_text_that_is_not_a_key() { let _ = program_data(&[], "not a key"); }
+
+    /// Every balanced log of up to 6 lines whose frames belong to the target or to an id one
+    /// char off, with data or `Program log:` spoof lines, and a `Log truncated` at each cut.
+    #[test]
+    fn program_data_returns_the_target_frame_payloads_on_every_small_log() {
+        const MAX_LINES: usize = 6;
+
+        #[derive(Default)]
+        struct Logs {
+            /// The target first, then two ids one char off.
+            ids: [String; 3],
+            lines: Vec<String>,
+            /// The payload of a data line that a target frame wrote.
+            want: Vec<Option<String>>,
+            frames: Vec<usize>,
+            runs: usize,
+            non_empty: usize,
+        }
+
+        impl Logs {
+            fn push(&mut self, line: String, want: Option<String>) {
+                self.lines.push(line);
+                self.want.push(want);
+            }
+
+            fn pop(&mut self) {
+                self.lines.pop();
+                self.want.pop();
+            }
+
+            fn walk(&mut self) {
+                let (used, open) = (self.lines.len(), self.frames.len());
+
+                if open == 0 && used > 0 {
+                    self.check();
+                }
+
+                // Leave room for the close line of every open frame.
+                if used + open + 2 <= MAX_LINES {
+                    for id in 0..self.ids.len() {
+                        self.push(
+                            format!("Program {} invoke [{}]", self.ids[id], open + 1),
+                            None,
+                        );
+                        self.frames.push(id);
+                        self.walk();
+                        self.frames.pop();
+                        self.pop();
+                    }
+                }
+
+                let Some(&top) = self.frames.last() else {
+                    return;
+                };
+
+                if used + open < MAX_LINES {
+                    for payload in [format!("p{used}"), format!("p{used} AQ==")] {
+                        let want = (top == 0).then(|| payload.clone());
+
+                        self.push(format!("Program data: {payload}"), want);
+                        self.walk();
+                        self.pop();
+                    }
+
+                    for spoof in ["Program log: invoke [2]", "Program log: success"] {
+                        self.push(spoof.to_owned(), None);
+                        self.walk();
+                        self.pop();
+                    }
+                }
+
+                self.frames.pop();
+
+                for close in ["success", "failed: custom program error: 0x1"] {
+                    self.push(format!("Program {} {close}", self.ids[top]), None);
+                    self.walk();
+                    self.pop();
+                }
+
+                self.frames.push(top);
+            }
+
+            /// No marker, then a marker at each cut followed by nothing, the rest, or one later
+            /// line: Agave keeps a later line that still fits.
+            fn check(&mut self) {
+                let (n, all) = (self.lines.len(), self.lines.clone());
+
+                self.run(&all, n);
+
+                for cut in 0..=n {
+                    let mut tails = vec![vec![], (cut..n).collect::<Vec<_>>()];
+                    tails.extend((cut..n).map(|later| vec![later]));
+
+                    for tail in tails {
+                        let mut logs = self.lines[..cut].to_vec();
+
+                        logs.push("Log truncated".to_owned());
+                        logs.extend(tail.iter().map(|&at| self.lines[at].clone()));
+                        self.run(&logs, cut);
+                    }
+                }
+            }
+
+            fn run(&mut self, logs: &[String], cut: usize) {
+                let want: Vec<&str> = self.want[..cut]
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+
+                self.runs += 1;
+                self.non_empty += usize::from(!want.is_empty());
+
+                assert_eq!(program_data(logs, &self.ids[0]), want, "{logs:#?}");
+            }
+        }
+
+        let target = KeyBytes::<32>::new([1; 32]).to_string();
+        let ids = [
+            target.clone(),
+            target[..target.len() - 1].to_owned(),
+            format!("{target}1"),
+        ];
+
+        let mut logs = Logs {
+            ids,
+            ..Logs::default()
+        };
+        logs.walk();
+
+        // A generator change that drops shapes fails here.
+        assert_eq!(logs.runs, 315_660);
+        assert!(logs.non_empty > 0);
+    }
+
+    /// Agave writes `Log truncated` once per transaction. Here an earlier instruction holds it,
+    /// so the logs of the target have no marker.
+    #[test]
+    fn event_log_messages_are_empty_after_an_earlier_log_truncated() {
+        let logs = log_lines(&[
+            "Program P1 invoke [1]",
+            "Log truncated",
+            "Program P1 success",
+            "Program P2 invoke [1]",
+            "Program data: AQIDBAUGBwgJCgsM",
+        ]);
+
+        let shared = Arc::new(InstructionShared {
+            log_messages: logs,
+            ..InstructionShared::default()
+        });
+
+        let mut outer = [KeyBytes::new([1; 32]), KeyBytes::new([2; 32])]
+            .into_iter()
+            .zip(0u32..)
+            .map(|(program, i)| InstructionUpdate {
+                program,
+                accounts: vec![],
+                data: vec![],
+                shared: Arc::clone(&shared),
+                inner: vec![],
+                path: Path::new_single(i),
+                log_range: 0..0,
+            })
+            .collect::<Vec<_>>();
+
+        assign_log_messages(&shared.log_messages, &mut outer);
+
+        assert_eq!(outer[1].log_range, 3..5);
+        let p2 = KeyBytes::<32>::new([2; 32]).to_string();
+        assert!(program_data(outer[1].event_log_messages(), &p2).is_empty());
     }
 
     /// Covers payloads that mimic invoke/close lines for every caller of the
