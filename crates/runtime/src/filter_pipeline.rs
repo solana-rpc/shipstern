@@ -236,27 +236,29 @@ pub(crate) fn transaction_matches(filter: &TransactionPrefilter, txn: &Transacti
         return true;
     };
 
-    let has = |key: &Pubkey| {
-        let key: &[u8] = key.as_ref();
-
+    // Filter sets can be large and a tx has few keys, so probe the sets per tx key.
+    let keys = || {
         message
             .account_keys
             .iter()
             .chain(&meta.loaded_writable_addresses)
             .chain(&meta.loaded_readonly_addresses)
-            .any(|k| k.as_slice() == key)
+            .filter_map(|k| <[u8; 32]>::try_from(k.as_slice()).ok().map(Pubkey::new))
     };
+    let has = |key: &Pubkey| keys().any(|k| k == *key);
 
     let no_include =
         filter.accounts_include.is_empty() && filter.cuckoo_accounts_include.is_empty();
     let included = no_include
-        || filter
-            .accounts_include
-            .iter()
-            .chain(filter.cuckoo_accounts_include.iter())
-            .any(has);
+        || (!filter.accounts_include.is_empty()
+            && keys().any(|k| filter.accounts_include.contains(&k)))
+        || (!filter.cuckoo_accounts_include.is_empty()
+            && keys().any(|k| filter.cuckoo_accounts_include.contains(&k)));
 
-    included && filter.accounts_required.iter().all(has) && !filter.accounts_exclude.iter().any(has)
+    included
+        && filter.accounts_required.iter().all(has)
+        && (filter.accounts_exclude.is_empty()
+            || !keys().any(|k| filter.accounts_exclude.contains(&k)))
 }
 
 #[cfg(test)]

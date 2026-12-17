@@ -527,6 +527,11 @@ mod tests {
             (0, 1)
         );
         assert_eq!(
+            bundled_calls(Prefilter::builder().transaction_cuckoo_accounts_include([[9u8; 32]]))
+                .await,
+            (1, 1)
+        );
+        assert_eq!(
             bundled_calls(Prefilter::builder().transaction_accounts_include([[5u8; 32]])).await,
             (0, 1)
         );
