@@ -64,7 +64,7 @@ impl Parser for AccountParser {
         let inner = acct
             .account
             .as_ref()
-            .ok_or(ParseError::Other("Missing account data".into()))?;
+            .ok_or_else(|| ParseError::Other("Missing account data".into()))?;
 
         let data = &inner.data;
 

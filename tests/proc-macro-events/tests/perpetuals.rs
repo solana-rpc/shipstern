@@ -275,7 +275,11 @@ fn resolve_events_from_logs_returns_empty_for_no_matches() {
 
 #[test]
 fn resolve_events_from_logs_skips_invalid_base64() {
-    let logs = vec!["Program data: !!!invalid-base64!!!".to_string()];
+    let logs = vec![
+        "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu invoke [1]".to_string(),
+        "Program data: !!!invalid-base64!!!".to_string(),
+        "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu success".to_string(),
+    ];
     let events = perpetuals::resolve_events_from_logs(&logs);
     assert!(events.is_empty());
 }
@@ -286,7 +290,11 @@ fn resolve_events_from_logs_skips_non_matching_discriminator() {
 
     let fake_data = vec![0xde, 0xad, 0xbe, 0xef, 0x00, 0x00, 0x00, 0x00];
     let encoded = base64::engine::general_purpose::STANDARD.encode(&fake_data);
-    let logs = vec![format!("Program data: {encoded}")];
+    let logs = vec![
+        "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu invoke [1]".to_string(),
+        format!("Program data: {encoded}"),
+        "Program PERPHjGBqRHArX4DySjwM6UJHiR3sWAatqfdBS2qQJu success".to_string(),
+    ];
 
     let events = perpetuals::resolve_events_from_logs(&logs);
     assert!(events.is_empty());

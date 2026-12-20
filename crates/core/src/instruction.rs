@@ -256,6 +256,38 @@ impl InstructionUpdate {
     #[must_use]
     pub fn log_messages(&self) -> &[String] { &self.shared.log_messages[self.log_range.clone()] }
 
+    ///
+    /// The [`log_messages`](Self::log_messages), or an empty slice when the transaction logs
+    /// have a `Log truncated` line before this instruction. Pass it to
+    /// [`program_data`](crate::log_messages::program_data), which stops at that line.
+    ///
+    /// Example output:
+    ///
+    /// ```rust, ignore
+    /// // Program P1 invoke [1]
+    /// // Log truncated
+    /// // Program P1 success
+    /// // Program P2 invoke [1]    <- the P2 instruction starts here
+    /// // Program data: AQID
+    /// assert!(p2_instruction.event_log_messages().is_empty());
+    /// ```
+    ///
+    #[must_use]
+    pub fn event_log_messages(&self) -> &[String] {
+        let truncated_before = self
+            .shared
+            .log_messages
+            .iter()
+            .take(self.log_range.start)
+            .any(|line| line == "Log truncated");
+
+        if truncated_before {
+            return &[];
+        }
+
+        self.log_messages()
+    }
+
     /// Log lines emitted directly by this instruction's program. Unlike
     /// [`log_messages`](Self::log_messages), lines from inner CPIs are skipped;
     /// this instruction's own invoke and close lines are kept.
