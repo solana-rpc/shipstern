@@ -158,15 +158,23 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
 
     let arg_fields = build_fields_ir(&args_name, &ix.arguments, ir, TypeKindIr::Helper);
 
-    // Skip the args wrapper when it shares a top-level DefinedType's name: the
-    // schema keeps the flat type, so the wrapper would nest one layer too deep.
-    // Fields fall back to `super::`, and a `pub use` keeps old paths working.
-    let collides_with_defined_type = ir
+    // Skip the args wrapper only when the sole argument is the top-level DefinedType of
+    // the same name, e.g. `swap(args: SwapArgs)`: the args are then that type, and a
+    // `pub use` keeps `instruction::SwapArgs` working. Any other arguments need the
+    // wrapper, which the proto schema renames to `IxSwapArgs`.
+    let is_defined_type = matches!(
+        arg_fields.as_slice(),
+        [FieldIr {
+            label: LabelIr::Singular,
+            field_type: FieldTypeIr::Message(name),
+            ..
+        }] if *name == args_name
+    ) && ir
         .types
         .iter()
         .any(|t| t.name == args_name && t.kind == TypeKindIr::DefinedType);
 
-    if !collides_with_defined_type {
+    if !is_defined_type {
         ir.types.push(TypeIr {
             name: args_name.clone(),
             fields: arg_fields,
