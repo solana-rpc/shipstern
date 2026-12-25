@@ -1,9 +1,12 @@
 use codama_nodes::InstructionNode;
 
-use crate::intermediate_representation::{
-    helpers::{build_fields_ir, discriminator_prefix_len},
-    FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, OptionEncodingIr, ScalarIr, SchemaIr,
-    TypeIr, TypeKindIr,
+use crate::{
+    intermediate_representation::{
+        helpers::{build_fields_ir, discriminator_prefix_len},
+        FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, OptionEncodingIr, ScalarIr,
+        SchemaIr, TypeIr, TypeKindIr,
+    },
+    render::instruction_parser::omitted_instruction_tags,
 };
 
 ///
@@ -157,7 +160,11 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
         kind: TypeKindIr::Instruction,
     });
 
-    let prefix_len = discriminator_prefix_len(&ix.arguments, &ix.discriminators, ir);
+    let prefix_len = omitted_instruction_tags(ix).map_or_else(
+        || discriminator_prefix_len(&ix.arguments, &ix.discriminators, ir),
+        |(count, _)| count,
+    );
+
     let arg_fields = build_fields_ir(
         &args_name,
         &ix.arguments,

@@ -854,7 +854,9 @@ mod field_presence_tests {
 
 #[cfg(test)]
 mod discriminator_injectivity_tests {
-    use crate::render::instruction_parser::{extract_ix_discriminator_key, DiscriminatorKey};
+    use std::collections::BTreeSet;
+
+    use crate::render::instruction_parser::{contradict, instruction_tags, Tag};
 
     /// A value its type cannot hold fails the build instead of dropping the arm.
     #[test]
@@ -865,39 +867,46 @@ mod discriminator_injectivity_tests {
         crate::render::instruction_parser::number_discriminator_bytes(&u8_type, 300);
     }
 
-    ///
-    /// Can one buffer satisfy both discriminators? Each is "these bytes at this
-    /// offset" or "exactly this length", so they conflict only where they overlap
-    /// and disagree. Keys that don't overlap both match, leaving arm order to pick.
-    ///
-    fn jointly_satisfiable(a: &DiscriminatorKey, b: &DiscriminatorKey) -> bool {
-        match (a.to_bytes_offset(), b.to_bytes_offset()) {
-            (Some((a_bytes, a_off)), Some((b_bytes, b_off))) => {
-                let disagrees = a_bytes.iter().enumerate().any(|(i, byte)| {
-                    let pos = a_off + i;
+    /// Tags that contradict each other fail the build, or the instruction would never match.
+    #[test]
+    fn contradicting_discriminators_fail_the_build() {
+        let size = |size| serde_json::json!({"kind": "sizeDiscriminatorNode", "size": size});
+        let byte = |offset, value| {
+            serde_json::json!({"kind": "constantDiscriminatorNode", "offset": offset, "constant": {
+                "kind": "constantValueNode",
+                "type": {"kind": "numberTypeNode", "format": "u8", "endian": "le"},
+                "value": {"kind": "numberValueNode", "number": value},
+            }})
+        };
+        let tags = |discriminators: [serde_json::Value; 2]| {
+            let ix = serde_json::from_value(serde_json::json!({
+                "kind": "instructionNode", "name": "swap", "accounts": [], "arguments": [],
+                "discriminators": discriminators,
+            }))
+            .unwrap();
 
-                    pos >= b_off && pos < b_off + b_bytes.len() && *byte != b_bytes[pos - b_off]
-                });
+            std::panic::catch_unwind(|| instruction_tags(&ix))
+        };
 
-                !disagrees
-            },
+        for pair in [[byte(0, 26), byte(0, 7)], [size(4), size(5)], [
+            byte(4, 1),
+            size(4),
+        ]] {
+            let message = *tags(pair).unwrap_err().downcast::<String>().unwrap();
 
-            // A size discriminator fixes the total length, so it can only coexist
-            // with a byte window that fits inside it.
-            (None, Some((bytes, off))) | (Some((bytes, off)), None) => {
-                let DiscriminatorKey::Size { size } = (match a {
-                    DiscriminatorKey::Size { .. } => a,
-                    _ => b,
-                }) else {
-                    return true;
-                };
-
-                *size >= off + bytes.len()
-            },
-
-            // Two size discriminators: distinct keys mean distinct lengths.
-            (None, None) => false,
+            assert!(message.contains("instruction `swap`"), "{message}");
         }
+
+        assert!(tags([byte(3, 1), size(4)]).is_ok());
+        assert!(tags([byte(0, 26), byte(0, 26)]).is_ok());
+    }
+
+    /// Can one buffer satisfy both sets of tags, with neither set holding the other? The parser
+    /// tries the larger set first, so a set inside another one is not a conflict.
+    fn conflict(a: &BTreeSet<Tag>, b: &BTreeSet<Tag>) -> bool {
+        let all = a.union(b).cloned().collect();
+
+        !contradict(&all) && !a.is_subset(b) && !b.is_subset(a)
     }
 
     struct Aliasing {
@@ -905,7 +914,7 @@ mod discriminator_injectivity_tests {
         cross_offset: Vec<String>,
     }
 
-    fn analyse(keys: &[(String, DiscriminatorKey)]) -> Aliasing {
+    fn analyse(keys: &[(String, BTreeSet<Tag>)]) -> Aliasing {
         let mut same_key = 0;
         let mut cross_offset = Vec::new();
 
@@ -917,7 +926,7 @@ mod discriminator_injectivity_tests {
                     continue;
                 }
 
-                if jointly_satisfiable(left, right) {
+                if conflict(left, right) {
                     cross_offset.push(format!("{left_name} ~ {right_name}"));
                 }
             }
@@ -937,7 +946,7 @@ mod discriminator_injectivity_tests {
     /// One fixture from `tests/idls`, with the discriminator key of each instruction.
     struct Fixture {
         name: String,
-        keys: Vec<(String, DiscriminatorKey)>,
+        keys: Vec<(String, BTreeSet<Tag>)>,
     }
 
     ///
@@ -969,13 +978,11 @@ mod discriminator_injectivity_tests {
                 },
             };
 
-            let keys: Vec<(String, DiscriminatorKey)> = root
+            let keys: Vec<(String, BTreeSet<Tag>)> = root
                 .program
                 .instructions
                 .iter()
-                .filter_map(|ix| {
-                    extract_ix_discriminator_key(ix).map(|key| (ix.name.to_string(), key))
-                })
+                .filter_map(|ix| instruction_tags(ix).map(|tags| (ix.name.to_string(), tags)))
                 .collect();
 
             let name = path
@@ -1021,43 +1028,33 @@ mod discriminator_injectivity_tests {
         );
     }
 
-    ///
-    /// The check above is only meaningful if `jointly_satisfiable` can say yes.
-    ///
-    /// A helper that always returned `false` would make the corpus test pass on
-    /// any input, so these pin both answers on hand-built keys.
-    ///
+    /// The check above is only meaningful if `conflict` can say yes, so this pins both answers.
     #[test]
-    fn joint_satisfiability_detects_real_overlap() {
-        let at = |off: usize, bytes: &[u8]| DiscriminatorKey::Field {
-            offset: off,
-            bytes: bytes.to_vec(),
+    fn conflict_detects_real_overlap() {
+        let at = |offset: usize, bytes: &[u8]| -> BTreeSet<Tag> {
+            let tag = |(at, value): (usize, &u8)| Tag::Byte { at, value: *value };
+
+            (offset..).zip(bytes).map(tag).collect()
         };
+        let size = |size| BTreeSet::from([Tag::Size(size)]);
 
         // Same window, different bytes: nothing matches both.
-        assert!(!jointly_satisfiable(&at(0, &[0x01]), &at(0, &[0x02])));
+        assert!(!conflict(&at(0, &[0x01]), &at(0, &[0x02])));
 
         // Disjoint windows: `01 .. .. .. .. .. .. .. AA` matches both.
-        assert!(jointly_satisfiable(&at(0, &[0x01]), &at(8, &[0xaa])));
+        assert!(conflict(&at(0, &[0x01]), &at(8, &[0xaa])));
 
-        // Overlapping and agreeing on the shared byte.
-        assert!(jointly_satisfiable(
-            &at(0, &[0x01, 0x02]),
-            &at(1, &[0x02, 0x03])
-        ));
+        // Overlapping, and agreeing or not on the shared byte.
+        assert!(conflict(&at(0, &[0x01, 0x02]), &at(1, &[0x02, 0x03])));
+        assert!(!conflict(&at(0, &[0x01, 0x02]), &at(1, &[0x99])));
 
-        // Overlapping and disagreeing on the shared byte.
-        assert!(!jointly_satisfiable(&at(0, &[0x01, 0x02]), &at(1, &[0x99])));
+        // The longer tag is tried first.
+        assert!(!conflict(&at(0, &[0x01]), &at(0, &[0x01, 0x02])));
 
-        // A size discriminator cannot coexist with a window past its end.
-        assert!(!jointly_satisfiable(
-            &DiscriminatorKey::Size { size: 4 },
-            &at(8, &[0xaa])
-        ));
-        assert!(jointly_satisfiable(
-            &DiscriminatorKey::Size { size: 16 },
-            &at(8, &[0xaa])
-        ));
+        // A size cannot coexist with a byte past its end, or with another size.
+        assert!(!conflict(&size(4), &at(8, &[0xaa])));
+        assert!(conflict(&size(16), &at(8, &[0xaa])));
+        assert!(!conflict(&size(4), &size(16)));
     }
 
     ///
@@ -1087,6 +1084,7 @@ mod discriminator_injectivity_tests {
                 "ambiguous_collision_group",
                 "colliding_envelope",
                 "collision_safe_cpi_event_envelope",
+                "instruction_tags",
                 "macro_arg_envelope_collision",
                 "raydium_amm_v4_with_swapv2",
             ],
