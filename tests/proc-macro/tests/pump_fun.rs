@@ -1,5 +1,8 @@
-use shipstern_core::{Parser, Pubkey};
-use shipstern_mock::tx_fixture;
+use shipstern_core::{
+    instruction::{InstructionUpdate, Path},
+    ParseError, Parser, Pubkey,
+};
+use shipstern_mock::{load_fixture, tx_fixture, FixtureData};
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::{check_protobuf_format, p};
 
@@ -439,4 +442,53 @@ fn hostile_buffers_never_panic() {
         reached > 0,
         "no buffer reached a decoder, so this corpus proves nothing about truncation",
     );
+}
+
+/// The sell emits its trade event through a self-CPI. `tx_fixture!` panics on any parse
+/// error, so the custom parser must skip the event, as `InstructionParser` does.
+#[tokio::test]
+async fn custom_parser_skips_self_cpi_events() {
+    #[derive(Debug, Clone, Copy)]
+    struct DefaultResolver;
+
+    impl pump_fun::InstructionResolver for DefaultResolver {
+        fn resolve(
+            &self,
+            accounts: &[Pubkey],
+            data: &[u8],
+            path: &Path,
+        ) -> Result<pump_fun::Instructions, ParseError> {
+            pump_fun::resolve_instruction_default(accounts, data, path)
+        }
+    }
+
+    const SELL: &str =
+        "4GtxzHLTW8ZqhhHLqXPK2DSqtqaMXBvknpkXqgtfGjxaPvBC6AdHnzvX6X8EgMo9V4Ua4osroEpk7Q3f3oernYTQ";
+    const EVENT_TAG: [u8; 8] = [0xe4, 0x45, 0xa5, 0x2e, 0x51, 0xcb, 0x9a, 0x1d];
+
+    let parser = pump_fun::CustomInstructionParser(DefaultResolver);
+
+    let ixs = tx_fixture!(SELL, &parser);
+
+    assert!(ixs.iter().flatten().any(|ix| matches!(
+        ix.instruction,
+        pump_fun::instruction::Instruction::Sell { .. }
+    )));
+
+    // With one tag byte changed, the data is not an event, so it reaches the resolver.
+    let FixtureData::Instructions(fixture) = load_fixture(SELL, &parser).await.unwrap() else {
+        panic!("expected a transaction fixture");
+    };
+    let event = fixture
+        .instructions
+        .iter()
+        .find(|ix| ix.data.starts_with(&EVENT_TAG))
+        .expect("the sell's self-CPI event");
+    let mut not_event = InstructionUpdate::from(event);
+    not_event.data[7] ^= 1;
+
+    assert!(matches!(
+        parser.parse(&not_event).await,
+        Err(ParseError::DiscriminatorNotFound(_))
+    ));
 }

@@ -128,9 +128,9 @@ the discriminator and the account count, supply a `CustomInstructionParser`; see
 
 ## The `program-events` feature
 
-Event parsing is feature-gated. Without `program-events`, the macro emits no event types
-and no self-CPI handling at all, however the IDL declares its events. A payload that another
-type links to is still emitted as an ordinary type.
+Event parsing is feature-gated. Without `program-events`, the macro emits no event types,
+however the IDL declares its events. Both instruction parsers still skip self-CPI events. A
+payload that another type links to is still emitted as an ordinary type.
 
 Enabling it also **changes the parser's output type**: `InstructionParser::Output` becomes
 `ProgramEventOutput`, which carries the decoded instruction alongside any events found on
