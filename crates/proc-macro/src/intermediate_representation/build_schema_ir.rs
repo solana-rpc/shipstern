@@ -4,12 +4,19 @@ use codama_nodes::{
     DefinedTypeNode, EnumVariantTypeNode, EventNode, NestedTypeNodeTrait, RootNode, TypeNode,
 };
 
-use crate::intermediate_representation::{helpers::unwrap_nested_struct, SchemaIr};
+use crate::intermediate_representation::{
+    helpers::{discriminator_prefix_len, drop_omitted, event_prefix_len, unwrap_nested_struct},
+    SchemaIr,
+};
 
 /// Build an intermediate representation of the IDL schema that we can use to render .proto and rust code.
 ///
 /// Why use IR? So we can unify the parsing. Then we have one source of truth for both the .proto renderer and Rust code.
-pub fn build_schema_ir(idl: &RootNode, events: &[EventNode]) -> SchemaIr {
+pub fn build_schema_ir(
+    idl: &RootNode,
+    events: &[EventNode],
+    envelope: Option<&crate::parse::ProgramEnvelope>,
+) -> SchemaIr {
     let mut ir = SchemaIr::default();
 
     reserve_direct_message_names(idl, events, &mut ir);
@@ -17,15 +24,16 @@ pub fn build_schema_ir(idl: &RootNode, events: &[EventNode]) -> SchemaIr {
     // codama-from-anchor moves account layouts to `accounts`, as it does events (#335), but a
     // list can name one. Defined types register after and win on a shared name.
     for account in &idl.program.accounts {
-        let data = unwrap_nested_struct(&account.data).clone();
+        let data = unwrap_nested_struct(&account.data);
+        let prefix_len = discriminator_prefix_len(&data.fields, &account.discriminators, &ir);
 
         ir.register_defined_type(
             crate::utils::to_pascal_case(&account.name),
-            TypeNode::Struct(data),
+            TypeNode::Struct(drop_omitted(data, prefix_len)),
         );
     }
 
-    let linked = linked_event_payloads(idl, events);
+    let linked = linked_event_payloads(idl, events, envelope, &ir);
 
     if linked.is_empty() {
         crate::intermediate_representation::build_defined_types(
@@ -46,7 +54,7 @@ pub fn build_schema_ir(idl: &RootNode, events: &[EventNode]) -> SchemaIr {
     );
 
     if cfg!(feature = "program-events") && !events.is_empty() {
-        crate::intermediate_representation::build_events_schema(events, &mut ir);
+        crate::intermediate_representation::build_events_schema(events, envelope, &mut ir);
     }
 
     ir
@@ -117,7 +125,12 @@ fn reserve_direct_message_names(idl: &RootNode, events: &[EventNode], ir: &mut S
 
 /// Event payloads that a type, account, argument or event links to. Converters keep
 /// them out of `definedTypes`, so the link would dangle (#335) or hit an enum helper (#336).
-fn linked_event_payloads(idl: &RootNode, events: &[EventNode]) -> Vec<DefinedTypeNode> {
+fn linked_event_payloads(
+    idl: &RootNode,
+    events: &[EventNode],
+    envelope: Option<&crate::parse::ProgramEnvelope>,
+    ir: &SchemaIr,
+) -> Vec<DefinedTypeNode> {
     if events.is_empty() {
         return Vec::new();
     }
@@ -177,15 +190,25 @@ fn linked_event_payloads(idl: &RootNode, events: &[EventNode]) -> Vec<DefinedTyp
         }
     }
 
+    let envelopes = envelope.map_or_else(
+        || vec![None; events.len()],
+        |program| program.resolve(events),
+    );
+
     events
         .iter()
-        .filter(|event| is_linked(&links, event))
-        .filter_map(|event| {
+        .zip(envelopes)
+        .filter(|(event, _)| is_linked(&links, event))
+        .filter_map(|(event, envelope)| {
             // Skip rather than panic: this also runs without `program-events`.
             let payload =
                 crate::intermediate_representation::helpers::event_struct(&event.data).ok()?;
 
-            Some(DefinedTypeNode::new(event.name.clone(), payload.clone()))
+            // A nested payload carries no discriminator.
+            let prefix_len = event_prefix_len(&payload.fields, &event.discriminators, envelope, ir);
+            let payload = drop_omitted(payload, prefix_len);
+
+            Some(DefinedTypeNode::new(event.name.clone(), payload))
         })
         .collect()
 }
@@ -249,8 +272,8 @@ fn collect_links(ty: &TypeNode, links: &mut HashSet<String>) {
 mod tests {
     use codama_nodes::{
         AccountNode, ArrayTypeNode, BytesTypeNode, DefaultValueStrategy, DefinedTypeLinkNode,
-        FixedSizeTypeNode, HiddenSuffixTypeNode, InstructionArgumentNode, InstructionNode,
-        MapTypeNode, NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode,
+        FieldDiscriminatorNode, FixedSizeTypeNode, HiddenSuffixTypeNode, InstructionArgumentNode,
+        InstructionNode, MapTypeNode, NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode,
         StructFieldTypeNode, StructTypeNode, U32, U64,
     };
 
@@ -259,8 +282,21 @@ mod tests {
     #[test]
     fn links_in_maps_sets_and_wrapped_events_emit_struct_payloads_only() {
         let link = DefinedTypeLinkNode::new;
-        let payload =
-            || StructTypeNode::new(vec![StructFieldTypeNode::new("x", NumberTypeNode::le(U64))]);
+        let omitted = |name: &'static str| StructFieldTypeNode {
+            default_value_strategy: Some(DefaultValueStrategy::Omitted),
+            ..StructFieldTypeNode::new(name, NumberTypeNode::le(U64))
+        };
+        let event = |name: &'static str| EventNode {
+            discriminators: vec![FieldDiscriminatorNode::new("tag", 0).into()],
+            ..EventNode::new(
+                name,
+                StructTypeNode::new(vec![
+                    omitted("tag"),
+                    omitted("version"),
+                    StructFieldTypeNode::new("x", NumberTypeNode::le(U64)),
+                ]),
+            )
+        };
 
         let commit = InstructionNode {
             name: "commit".into(),
@@ -282,9 +318,9 @@ mod tests {
         let outer = HiddenSuffixTypeNode::<TypeNode>::new(outer, vec![]);
 
         let events = vec![
-            EventNode::new("inMap", payload()),
-            EventNode::new("inSet", payload()),
-            EventNode::new("inWrapper", payload()),
+            event("inMap"),
+            event("inSet"),
+            event("inWrapper"),
             EventNode::new("outer", outer),
             EventNode::new("notStruct", NumberTypeNode::le(U64)),
         ];
@@ -293,12 +329,19 @@ mod tests {
             ProgramNode::new("p", "11111111111111111111111111111111").add_instruction(commit),
         );
 
-        let names: Vec<_> = linked_event_payloads(&idl, &events)
-            .into_iter()
-            .map(|defined_type| defined_type.name.to_string())
-            .collect();
+        let payloads = linked_event_payloads(&idl, &events, None, &SchemaIr::default());
+        let names: Vec<_> = payloads.iter().map(|payload| &**payload.name).collect();
 
         assert_eq!(names, ["inMap", "inSet", "inWrapper", "outer"]);
+
+        // The discriminator is not in a nested payload; the omitted `version` is.
+        let TypeNode::Struct(in_map) = &*payloads[0].r#type else {
+            panic!("expected a struct payload");
+        };
+
+        let fields: Vec<_> = in_map.fields.iter().map(|field| &**field.name).collect();
+
+        assert_eq!(fields, ["version", "x"]);
     }
 
     /// Without `program-events`, a payload that only an unlinked event holds is not emitted.
@@ -329,7 +372,7 @@ mod tests {
             ProgramNode::new("p", "11111111111111111111111111111111").add_instruction(commit),
         );
 
-        let names: Vec<_> = linked_event_payloads(&idl, &events)
+        let names: Vec<_> = linked_event_payloads(&idl, &events, None, &SchemaIr::default())
             .into_iter()
             .map(|defined_type| defined_type.name.to_string())
             .collect();
@@ -339,7 +382,7 @@ mod tests {
 
     /// A list of an account is sized by the fields its reader reads, not the omitted discriminator.
     #[test]
-    fn a_list_of_an_account_skips_omitted_fields() {
+    fn a_list_of_an_account_skips_its_discriminator() {
         let discriminator = StructFieldTypeNode {
             default_value_strategy: Some(DefaultValueStrategy::Omitted),
             ..StructFieldTypeNode::new(
@@ -349,6 +392,10 @@ mod tests {
         };
         let vault = StructTypeNode::new(vec![
             discriminator,
+            StructFieldTypeNode {
+                default_value_strategy: Some(DefaultValueStrategy::Omitted),
+                ..StructFieldTypeNode::new("version", NumberTypeNode::le(U64))
+            },
             StructFieldTypeNode::new("amount", NumberTypeNode::le(U64)),
         ]);
         let holder = StructTypeNode::new(vec![StructFieldTypeNode::new(
@@ -358,15 +405,18 @@ mod tests {
 
         let idl = RootNode::new(
             ProgramNode::new("p", "11111111111111111111111111111111")
-                .add_account(AccountNode::new("vault", vault))
+                .add_account(AccountNode {
+                    discriminators: vec![FieldDiscriminatorNode::new("discriminator", 0).into()],
+                    ..AccountNode::new("vault", vault)
+                })
                 .add_defined_type(DefinedTypeNode::new("holder", holder)),
         );
 
-        let ir = build_schema_ir(&idl, &[]);
+        let ir = build_schema_ir(&idl, &[], None);
 
         assert_eq!(
             ir.min_wire_size(&TypeNode::Link(DefinedTypeLinkNode::new("vault"))),
-            8
+            16
         );
     }
 }
