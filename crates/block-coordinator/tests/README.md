@@ -40,10 +40,13 @@
 | `first_flush_waits_for_a_parent_with_counted_accounts` | The first flush does not skip a parent whose counted accounts still parse |
 | `finality_waits_for_a_parent_with_records_at_startup` | At startup, finality does not pass a parent slot that holds records, so the block machine cannot guess its bank |
 | `losers_seen_after_the_winner_do_not_count_toward_the_pending_limit` | A loser first seen after its slot's winner committed does not use up the pending-bank limit |
+| `commitments_from_before_the_stream_do_not_count_toward_the_pending_limit` | Commitments for slots from before the stream do not use up the pending-bank limit at startup |
 | `commitments_that_never_flush_stop_coordinator` | Commitments for banks that never freeze count toward the pending-bank limit |
 | `first_block_of_a_stream_started_mid_slot_is_discarded` | Before the first flush, a block missing its CreatedBank and first entry is discarded and does not block its child |
 | `block_meta_before_every_entry_at_startup_waits_for_them` | At startup, a block whose CreatedBank was seen waits for entries that all come after its BlockMeta |
 | `second_death_drops_the_held_repair_bank` | A second death of a slot, which block machine 0.11 does not report, still drops its held repair bank |
+| `record_after_a_second_death_does_not_block` | A record that arrives after an unreported second death does not bring its dead bank back |
+| `repeated_death_keeps_the_flushed_repair_bank` | A repeated death does not discard a repair bank that already committed and flushed |
 | `repair_after_a_second_death_flushes_before_its_child` | Dropping banks after an unreported second death keeps the slot open, so a later repair flushes before its child |
 | `repair_block_meta_after_its_child_flushes_first` | A child of a dead slot waits for the repair's BlockMeta, even when it comes after the child's |
 | `short_replacement_of_a_forked_slot_flushes_before_its_child_at_startup` | At startup, a held replacement in a forked slot is frozen in the state, so its child waits for it |

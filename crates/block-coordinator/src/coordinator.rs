@@ -204,11 +204,11 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
                 self.created_at_startup = HashSet::new();
             }
 
-            let (unflushed, oldest_unflushed) = self
-                .commitments
-                .unflushed(self.state.flushed_through(), |key| {
-                    self.state.is_invalidated_bank(key)
-                });
+            let (unflushed, oldest_unflushed) = self.commitments.unflushed(
+                self.state.flushed_through(),
+                |slot| self.state.is_before_stream(slot),
+                |key| self.state.is_invalidated_bank(key),
+            );
             let pending = self.state.pending_bank_count().max(unflushed);
             if pending > self.max_pending_banks {
                 return Err(CoordinatorError::TooManyPendingBanks {
@@ -533,13 +533,17 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
         // Block machine 0.11 reports a slot's death only once. A later death, of a repair bank,
         // still discards the slot's banks inside it, so discard them here too, or they stay pending.
         // Drop only the banks: marking the slot dead again would let a child flush past the next
-        // repair before its BlockMeta.
+        // repair before its BlockMeta. A bank with nothing buffered can still get a late record, so
+        // drop it too, unless it committed.
         if let Some(slot) = dead_slot
             && !dead_slot_reported
         {
-            let dropped: Vec<BankKey> = self
-                .state
-                .banks_of(slot)
+            let mut banks = self.state.banks_of(slot);
+            banks.extend(
+                self.seen_banks_of(slot)
+                    .filter(|&key| !self.commitments.contains(key)),
+            );
+            let dropped: Vec<BankKey> = banks
                 .into_iter()
                 .filter(|key| !self.wrapper.sm.is_bank_trackable(key.bank_id))
                 .collect();
@@ -619,6 +623,15 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
             reason: DiscardReason::Incomplete,
         };
         std::iter::once(discarded).chain(short.statuses).collect()
+    }
+
+    /// Every bank of `slot` in `bank_slots`, with or without a buffer.
+    fn seen_banks_of(&self, slot: Slot) -> impl Iterator<Item = BankKey> + '_ {
+        self.bank_slots
+            .iter()
+            .flatten()
+            .filter(move |&(_, &bank_slot)| bank_slot == slot)
+            .map(move |(&bank_id, _)| BankKey::new(slot, bank_id))
     }
 
     /// Bank IDs are per node, and one stream comes from one node, so a bank is in one slot.
