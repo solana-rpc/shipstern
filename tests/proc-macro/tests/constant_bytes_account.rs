@@ -17,6 +17,22 @@ fn parses_account_after_byte_constant_discriminator() {
     assert_eq!(vault.amount, 42);
 }
 
+/// The IDL gives the account 10 bytes, the size of its struct with the tag in it.
+#[test]
+fn a_constant_kept_in_the_struct_is_read_with_it() {
+    let mut data = vec![0xc0, 0xde];
+    data.extend_from_slice(&42_u64.to_le_bytes());
+
+    let parsed = constant_bytes_account::ConstantBytesAccountAccount::try_unpack(&data)
+        .expect("byte-valued constant discriminator should match");
+
+    let constant_bytes_account::account::Account::SizedVault(vault) = parsed.account else {
+        panic!("expected SizedVault");
+    };
+
+    assert_eq!((vault.tag.as_slice(), vault.amount), (&data[..2], 42));
+}
+
 #[test]
 fn rejects_an_unknown_byte_constant_discriminator() {
     let mut data = vec![2];

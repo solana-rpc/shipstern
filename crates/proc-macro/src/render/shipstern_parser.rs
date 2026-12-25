@@ -46,7 +46,11 @@ pub fn shipstern_parser(
 
     let program_pubkey = crate::render::program_pubkey(&idl.program.public_key);
 
-    let schema_ir = crate::intermediate_representation::build_schema_ir(idl, events);
+    let schema_ir = crate::intermediate_representation::build_schema_ir(
+        idl,
+        events,
+        config.idl_envelope.as_ref(),
+    );
 
     let schema_types = crate::render::rust_types_from_ir(&schema_ir);
     let size_prefixed_helpers = crate::render::size_prefixed_helpers(&schema_ir);
@@ -69,7 +73,8 @@ pub fn shipstern_parser(
         quote! {}
     };
 
-    let account_parser = crate::render::account_parser(&idl.program.name, &idl.program.accounts);
+    let account_parser =
+        crate::render::account_parser(&idl.program.name, &idl.program.accounts, &schema_ir);
 
     let has_events = cfg!(feature = "program-events") && !events.is_empty();
     let has_instructions = !idl.program.instructions.is_empty();

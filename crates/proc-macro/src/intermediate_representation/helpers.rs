@@ -9,6 +9,12 @@ pub trait FieldLikeNode {
     fn name(&self) -> &codama_nodes::CamelCaseString;
     fn r#type(&self) -> &codama_nodes::TypeNode;
     fn default_value_strategy(&self) -> Option<codama_nodes::DefaultValueStrategy>;
+    /// The default as wire bytes, `None` unless it is bytes or an unsigned number.
+    fn default_bytes(&self) -> Option<Vec<u8>>;
+
+    fn is_omitted(&self) -> bool {
+        self.default_value_strategy() == Some(codama_nodes::DefaultValueStrategy::Omitted)
+    }
 }
 
 impl FieldLikeNode for codama_nodes::StructFieldTypeNode {
@@ -18,6 +24,10 @@ impl FieldLikeNode for codama_nodes::StructFieldTypeNode {
 
     fn default_value_strategy(&self) -> Option<codama_nodes::DefaultValueStrategy> {
         self.default_value_strategy
+    }
+
+    fn default_bytes(&self) -> Option<Vec<u8>> {
+        value_bytes(&self.r#type, (*self.default_value).as_ref()?)
     }
 }
 
@@ -29,11 +39,44 @@ impl FieldLikeNode for codama_nodes::InstructionArgumentNode {
     fn default_value_strategy(&self) -> Option<codama_nodes::DefaultValueStrategy> {
         self.default_value_strategy
     }
+
+    fn default_bytes(&self) -> Option<Vec<u8>> {
+        use codama_nodes::InstructionInputValueNode as V;
+
+        match (*self.default_value).as_ref()? {
+            V::BytesValue(bytes) => crate::parse::try_decode_bytes(bytes),
+            V::NumberValue(number) => number_bytes(&self.r#type, number),
+            _ => None,
+        }
+    }
+}
+
+/// Wire bytes of a bytes or unsigned number value of type `ty`.
+fn value_bytes(ty: &codama_nodes::TypeNode, value: &codama_nodes::ValueNode) -> Option<Vec<u8>> {
+    match value {
+        codama_nodes::ValueNode::Bytes(bytes) => crate::parse::try_decode_bytes(bytes),
+        codama_nodes::ValueNode::Number(number) => number_bytes(ty, number),
+        _ => None,
+    }
+}
+
+fn number_bytes(
+    ty: &codama_nodes::TypeNode,
+    number: &codama_nodes::NumberValueNode,
+) -> Option<Vec<u8>> {
+    let codama_nodes::Number::UnsignedInteger(value) = number.number else {
+        return None;
+    };
+
+    crate::render::instruction_parser::try_number_discriminator_bytes(ty, value).ok()
 }
 
 ///
 /// Build IR fields from any field-like nodes, handling inline tuple and struct
 /// definitions by materializing new messages for them.
+///
+/// The parser strips the first `prefix_len` fields before it decodes the struct, so the omitted
+/// ones among them are left out. Any other omitted field is still on the wire and is kept.
 ///
 /// E.g. for a struct like:
 ///
@@ -61,6 +104,7 @@ impl FieldLikeNode for codama_nodes::InstructionArgumentNode {
 pub fn build_fields_ir(
     parent_name: &str,
     fields: &[impl FieldLikeNode],
+    prefix_len: usize,
     ir: &mut SchemaIr,
     tuple_msg_kind: TypeKindIr,
 ) -> Vec<FieldIr> {
@@ -68,8 +112,8 @@ pub fn build_fields_ir(
     let mut tag: u32 = 0;
     let mut seen_names: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
 
-    for field in fields {
-        if field.default_value_strategy() == Some(codama_nodes::DefaultValueStrategy::Omitted) {
+    for (index, field) in fields.iter().enumerate() {
+        if field.is_omitted() && index < prefix_len {
             continue;
         }
 
@@ -95,7 +139,14 @@ pub fn build_fields_ir(
             parent_name,
             crate::utils::to_pascal_case(&field_name)
         );
-        let (label, field_type) = materialize_type(&base_name, field.r#type(), ir, &tuple_msg_kind);
+
+        let (label, field_type) = match bare_bytes_len(field) {
+            Some(len) => (
+                LabelIr::Singular,
+                FieldTypeIr::Scalar(ScalarIr::FixedBytes(len)),
+            ),
+            None => materialize_type(&base_name, field.r#type(), ir, &tuple_msg_kind),
+        };
 
         out.push(FieldIr {
             name: field_name,
@@ -108,6 +159,171 @@ pub fn build_fields_ir(
     out
 }
 
+///
+/// How many leading fields the parser strips with the first discriminator, the only one it
+/// matches.
+///
+/// An omitted field discriminator strips up to its field. If it is kept, or a field before it is,
+/// the struct holds them all. A constant strips its own bytes, so its carrier is the leading
+/// omitted fields that hold them; an omitted field with other bytes is data after the constant. A
+/// size strips nothing.
+///
+/// ```rust, ignore
+/// // constant b7 @0, fields [tag = b7 omitted, version = 01 omitted, amount] -> 1
+/// // constant b7 @0, fields [version = 01 omitted, amount]                   -> 0
+/// ```
+///
+pub fn discriminator_prefix_len(
+    fields: &[impl FieldLikeNode],
+    discriminators: &[codama_nodes::DiscriminatorNode],
+    ir: &SchemaIr,
+) -> usize {
+    let node = match discriminators.first() {
+        Some(codama_nodes::DiscriminatorNode::Constant(node)) => node,
+        Some(codama_nodes::DiscriminatorNode::Field(node)) => {
+            return fields
+                .iter()
+                .take_while(|field| field.is_omitted())
+                .position(|field| field.name() == &node.name)
+                .map_or(0, |index| index + 1);
+        },
+        Some(codama_nodes::DiscriminatorNode::Size(_)) | None => return 0,
+    };
+
+    let Some(constant) = value_bytes(&node.constant.r#type, &node.constant.value) else {
+        return 0;
+    };
+
+    let offset = crate::utils::as_index(node.offset);
+    let mut start = 0;
+
+    let carrier = fields.iter().take_while(|field| {
+        // Bare bytes and a `shortU16` have no fixed size, so the default gives the length.
+        let size = ir
+            .fixed_size_of_type(field.r#type())
+            .or_else(|| field.default_bytes().map(|bytes| bytes.len()));
+
+        let Some(end) = size.map(|size| start + size) else {
+            return false;
+        };
+
+        let carries = field.is_omitted()
+            && end <= offset + constant.len()
+            && carries_constant(*field, start..end, offset, &constant);
+
+        start = end;
+        carries
+    });
+
+    carrier.count()
+}
+
+///
+/// How many leading fields of an event struct are its discriminators.
+///
+/// An enveloped payload starts after the last constant. Its struct can hold the envelope too, or
+/// start at the event's own discriminator.
+///
+/// ```rust, ignore
+/// // constants e4.. @0, a1.. @8
+/// // fields [tag = e4.., disc = a1.., version = 01, amount] -> 2
+/// // fields [version = 01, amount]                          -> 0
+/// ```
+///
+pub fn event_prefix_len(
+    fields: &[impl FieldLikeNode],
+    discriminators: &[codama_nodes::DiscriminatorNode],
+    envelope: Option<&crate::parse::CpiEventEnvelope>,
+    ir: &SchemaIr,
+) -> usize {
+    use codama_nodes::DiscriminatorNode as D;
+
+    let mut constants: Vec<_> = discriminators
+        .iter()
+        .filter_map(|discriminator| match discriminator {
+            D::Constant(node) => Some(node.clone()),
+            _ => None,
+        })
+        .collect();
+
+    constants.sort_by_key(|node| node.offset);
+
+    let (Some(envelope), Some(mut last)) = (envelope, constants.pop()) else {
+        return discriminator_prefix_len(fields, discriminators, ir);
+    };
+
+    let tag = constants.into_iter().next().map(D::Constant);
+
+    if discriminator_prefix_len(fields, tag.as_slice(), ir) == 0 {
+        last.offset -= envelope.payload_offset as u64;
+    }
+
+    discriminator_prefix_len(fields, &[D::Constant(last)], ir)
+}
+
+/// Whether an account matched by the number `constant` is read from byte 0, its tag included.
+pub fn struct_holds_tag(
+    fields: &[impl FieldLikeNode],
+    constant: &codama_nodes::ConstantDiscriminatorNode,
+    ir: &SchemaIr,
+) -> bool {
+    if discriminator_prefix_len(fields, &[constant.clone().into()], ir) == 0 {
+        return true;
+    }
+
+    // An omitted tag followed by a kept enum of its size with a variant for its value: the IDL
+    // declares the one byte twice, and only the enum is in the data.
+    let [carrier, next, ..] = fields else {
+        return false;
+    };
+
+    let tag = value_bytes(&constant.constant.r#type, &constant.constant.value);
+
+    constant.offset == 0
+        && !next.is_omitted()
+        && carrier.default_bytes() == tag
+        && tag.is_some_and(|tag| ir.is_enum_with_tag(next.r#type(), &tag))
+}
+
+/// The struct as another type embeds it: without the omitted fields among its first `prefix_len`.
+pub fn drop_omitted(
+    data: &codama_nodes::StructTypeNode,
+    prefix_len: usize,
+) -> codama_nodes::StructTypeNode {
+    let (prefix, rest) = data.fields.split_at(prefix_len);
+    let kept = prefix.iter().filter(|field| !field.is_omitted());
+
+    codama_nodes::StructTypeNode::new(kept.chain(rest).cloned().collect())
+}
+
+/// Whether the default of the field at bytes `span` is the constant's bytes where they overlap.
+fn carries_constant(
+    field: &impl FieldLikeNode,
+    span: std::ops::Range<usize>,
+    offset: usize,
+    constant: &[u8],
+) -> bool {
+    let mut overlap = span.start.max(offset)..span.end;
+
+    if overlap.is_empty() {
+        return true;
+    }
+
+    field.default_bytes().is_some_and(|default| {
+        default.len() == span.len()
+            && overlap.all(|at| default[at - span.start] == constant[at - offset])
+    })
+}
+
+/// The length of an omitted bare `bytesTypeNode`, which has none of its own: that of its default.
+fn bare_bytes_len(field: &impl FieldLikeNode) -> Option<usize> {
+    if !field.is_omitted() || !matches!(field.r#type(), codama_nodes::TypeNode::Bytes(_)) {
+        return None;
+    }
+
+    field.default_bytes().map(|bytes| bytes.len())
+}
+
 /// Materialize a Codama type whenever its protobuf form needs a named message,
 /// recursing through arrays, maps, sets, tuples and options. Deeper wrappers get
 /// suffixes so a name is never reused at another depth.
@@ -117,7 +333,7 @@ pub fn materialize_type(
     ir: &mut SchemaIr,
     kind: &TypeKindIr,
 ) -> (LabelIr, FieldTypeIr) {
-    use codama_nodes::TypeNode as T;
+    use codama_nodes::{Endianness, NumberFormat, TypeNode as T};
 
     match type_node {
         T::Struct(struct_type) => {
@@ -232,6 +448,21 @@ pub fn materialize_type(
             }
         },
 
+        T::Number(number) => {
+            let single_byte = matches!(number.format, NumberFormat::U8 | NumberFormat::I8);
+
+            assert!(
+                number.format != NumberFormat::ShortU16
+                    && (single_byte || number.endian == Endianness::Le),
+                "number `{base_name}`: unsupported format {:?} {:?}; generated parsers read \
+                 fixed-width LE numbers",
+                number.format,
+                number.endian
+            );
+
+            (LabelIr::Singular, map_type(type_node))
+        },
+
         other => ir.resolve_field(LabelIr::Singular, map_type(other)),
     }
 }
@@ -330,7 +561,13 @@ fn materialize_struct_message(
     ir: &mut SchemaIr,
     type_kind: TypeKindIr,
 ) -> String {
-    let fields = build_fields_ir(struct_msg_name, &struct_type.fields, ir, type_kind.clone());
+    let fields = build_fields_ir(
+        struct_msg_name,
+        &struct_type.fields,
+        0,
+        ir,
+        type_kind.clone(),
+    );
 
     ir.push_unique_type(TypeIr {
         name: struct_msg_name.to_string(),
@@ -509,9 +746,10 @@ pub fn event_struct(
 #[cfg(test)]
 mod tests {
     use codama_nodes::{
-        AmountTypeNode, ArrayTypeNode, BytesTypeNode, DefinedTypeLinkNode, FixedSizeTypeNode,
-        NumberTypeNode, OptionTypeNode, StringTypeNode, StructFieldTypeNode, StructTypeNode,
-        TypeNode, U32, U64, U8,
+        AmountTypeNode, ArrayTypeNode, BytesTypeNode, ConstantDiscriminatorNode, ConstantValueNode,
+        DefinedTypeLinkNode, EnumEmptyVariantTypeNode, EnumTypeNode, FixedSizeTypeNode,
+        NumberTypeNode, NumberValueNode, OptionTypeNode, ShortU16, StringTypeNode,
+        StructFieldTypeNode, StructTypeNode, TypeNode, U16, U32, U64, U8,
     };
 
     use super::*;
@@ -561,6 +799,106 @@ mod tests {
         list_label(ArrayTypeNode::prefixed(bytes(0), NumberTypeNode::le(U32)));
     }
 
+    #[test]
+    #[should_panic(expected = "number `ItemsItem`: unsupported format U64 Be")]
+    fn a_big_endian_number_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(
+            NumberTypeNode::be(U64),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "number `ItemsItem`: unsupported format ShortU16 Le")]
+    fn a_short_u16_number_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(
+            NumberTypeNode::le(ShortU16),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    /// Only a kept enum of the tag's size, right after the tag and with a variant for it, is the
+    /// tag declared a second time.
+    #[test]
+    fn a_tag_is_declared_twice_only_by_an_enum_that_can_hold_it() {
+        let tag = |omitted_after: bool, r#enum: EnumTypeNode, offset| {
+            let omitted = |name: &'static str, value: u32| StructFieldTypeNode {
+                default_value_strategy: Some(codama_nodes::DefaultValueStrategy::Omitted),
+                default_value: Box::new(Some(NumberValueNode::new(value).into())),
+                ..StructFieldTypeNode::new(name, NumberTypeNode::le(U8))
+            };
+
+            let mut fields = vec![omitted("tag", 2)];
+            fields.extend(omitted_after.then(|| omitted("version", 1)));
+            fields.push(StructFieldTypeNode::new("kind", r#enum));
+
+            let constant =
+                ConstantValueNode::new(NumberTypeNode::le(U8), NumberValueNode::new(2u32));
+            let constant = ConstantDiscriminatorNode::new(constant, offset);
+
+            struct_holds_tag(&fields, &constant, &SchemaIr::default())
+        };
+        let variants = |count| {
+            let variant = |_| EnumEmptyVariantTypeNode::new("v").into();
+
+            EnumTypeNode::new((0..count).map(variant).collect())
+        };
+        let wide = EnumTypeNode {
+            size: NumberTypeNode::le(U16).into(),
+            ..variants(3)
+        };
+        let numbered = |discriminator| {
+            EnumTypeNode::new(vec![EnumEmptyVariantTypeNode {
+                discriminator: Some(discriminator),
+                ..EnumEmptyVariantTypeNode::new("v")
+            }
+            .into()])
+        };
+
+        assert!(tag(false, variants(3), 0));
+        assert!(tag(false, numbered(2), 0));
+
+        assert!(!tag(false, variants(2), 0));
+        assert!(!tag(false, numbered(3), 0));
+        assert!(!tag(false, wide, 0));
+        assert!(!tag(true, variants(3), 0));
+        assert!(!tag(false, variants(3), 1));
+    }
+
+    /// The enum is data of its own when it is omitted too, or when the field before it holds only
+    /// the low byte of the tag.
+    #[test]
+    fn an_enum_after_the_tag_can_be_data_of_its_own() {
+        let omitted = |field| StructFieldTypeNode {
+            default_value_strategy: Some(codama_nodes::DefaultValueStrategy::Omitted),
+            default_value: Box::new(Some(NumberValueNode::new(1u32).into())),
+            ..field
+        };
+        let kind = |size| {
+            let variants = vec![EnumEmptyVariantTypeNode::new("v").into(); 2];
+
+            StructFieldTypeNode::new("kind", EnumTypeNode {
+                size: NumberTypeNode::le(size).into(),
+                ..EnumTypeNode::new(variants)
+            })
+        };
+        let holds = |next, size| {
+            let tag = omitted(StructFieldTypeNode::new("tag", NumberTypeNode::le(U8)));
+            let constant =
+                ConstantValueNode::new(NumberTypeNode::le(size), NumberValueNode::new(1u32));
+
+            struct_holds_tag(
+                &[tag, next],
+                &ConstantDiscriminatorNode::new(constant, 0),
+                &SchemaIr::default(),
+            )
+        };
+
+        assert!(holds(kind(U8), U8));
+        assert!(!holds(omitted(kind(U8)), U8));
+        assert!(!holds(kind(U16), U16));
+    }
+
     /// An unsupported item must not be reported as an item that reads 0 bytes.
     #[test]
     #[should_panic(expected = "map_type not implemented for Amount")]
@@ -588,6 +926,21 @@ mod tests {
     fn a_struct_of_zero_size_bytes_fails_the_build() {
         list_label(ArrayTypeNode::prefixed(
             StructTypeNode::new(vec![StructFieldTypeNode::new("pad", bytes(0))]),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    /// An omitted field is in the struct too, so it counts as a `Vec<u8>` field.
+    #[test]
+    #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
+    fn a_struct_of_omitted_zero_size_bytes_fails_the_build() {
+        let pad = StructFieldTypeNode {
+            default_value_strategy: Some(codama_nodes::DefaultValueStrategy::Omitted),
+            ..StructFieldTypeNode::new("pad", bytes(0))
+        };
+
+        list_label(ArrayTypeNode::prefixed(
+            StructTypeNode::new(vec![pad]),
             NumberTypeNode::le(U32),
         ));
     }
