@@ -101,8 +101,10 @@ pub mod fee_type {
     #[shipstern(oneof)]
     #[derive(Clone, PartialEq)]
     pub enum Value {
+        #[hint(tag = 2)]
         Fee(super::Fee),
 
+        #[hint(tag = 3)]
         ReferralBps(u32),
     }
 }
@@ -870,5 +872,36 @@ pub(crate) fn fee_type_to_proto(v: spl_stake_pool::state::FeeType) -> FeeType {
             kind: FeeKind::StakeReferral as i32,
             value: Some(Value::ReferralBps(bps as u32)),
         },
+    }
+}
+
+#[cfg(all(test, feature = "proto"))]
+mod tests {
+    use prost::Message;
+
+    use super::*;
+
+    /// `kind` is field 1, so the values must use the fields 2 and 3 that `FeeType` declares.
+    #[test]
+    fn fee_type_round_trips() {
+        let fee = Fee {
+            denominator: 100,
+            numerator: 3,
+        };
+        let cases = [
+            (0x12, fee_type::Value::Fee(fee)),
+            (0x18, fee_type::Value::ReferralBps(50)),
+        ];
+
+        for (key, value) in cases {
+            let fee_type = FeeType {
+                kind: FeeKind::SolDeposit as i32,
+                value: Some(value),
+            };
+            let bytes = fee_type.encode_to_vec();
+
+            assert_eq!(bytes[2], key);
+            assert_eq!(FeeType::decode(bytes.as_slice()).unwrap(), fee_type);
+        }
     }
 }
