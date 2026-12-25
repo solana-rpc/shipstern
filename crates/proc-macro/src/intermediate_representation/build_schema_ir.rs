@@ -4,7 +4,7 @@ use codama_nodes::{
     DefinedTypeNode, EnumVariantTypeNode, EventNode, NestedTypeNodeTrait, RootNode, TypeNode,
 };
 
-use crate::intermediate_representation::SchemaIr;
+use crate::intermediate_representation::{helpers::unwrap_nested_struct, SchemaIr};
 
 /// Build an intermediate representation of the IDL schema that we can use to render .proto and rust code.
 ///
@@ -13,6 +13,17 @@ pub fn build_schema_ir(idl: &RootNode, events: &[EventNode]) -> SchemaIr {
     let mut ir = SchemaIr::default();
 
     reserve_direct_message_names(idl, events, &mut ir);
+
+    // codama-from-anchor moves account layouts to `accounts`, as it does events (#335), but a
+    // list can name one. Defined types register after and win on a shared name.
+    for account in &idl.program.accounts {
+        let data = unwrap_nested_struct(&account.data).clone();
+
+        ir.register_defined_type(
+            crate::utils::to_pascal_case(&account.name),
+            TypeNode::Struct(data),
+        );
+    }
 
     let linked = linked_event_payloads(idl, events);
 
@@ -237,8 +248,9 @@ fn collect_links(ty: &TypeNode, links: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use codama_nodes::{
-        DefinedTypeLinkNode, FixedSizeTypeNode, HiddenSuffixTypeNode, InstructionArgumentNode,
-        InstructionNode, MapTypeNode, NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode,
+        AccountNode, ArrayTypeNode, BytesTypeNode, DefaultValueStrategy, DefinedTypeLinkNode,
+        FixedSizeTypeNode, HiddenSuffixTypeNode, InstructionArgumentNode, InstructionNode,
+        MapTypeNode, NumberTypeNode, ProgramNode, SetTypeNode, SizePrefixTypeNode,
         StructFieldTypeNode, StructTypeNode, U32, U64,
     };
 
@@ -323,5 +335,38 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["a", "b"]);
+    }
+
+    /// A list of an account is sized by the fields its reader reads, not the omitted discriminator.
+    #[test]
+    fn a_list_of_an_account_skips_omitted_fields() {
+        let discriminator = StructFieldTypeNode {
+            default_value_strategy: Some(DefaultValueStrategy::Omitted),
+            ..StructFieldTypeNode::new(
+                "discriminator",
+                FixedSizeTypeNode::new(BytesTypeNode::new(), 8),
+            )
+        };
+        let vault = StructTypeNode::new(vec![
+            discriminator,
+            StructFieldTypeNode::new("amount", NumberTypeNode::le(U64)),
+        ]);
+        let holder = StructTypeNode::new(vec![StructFieldTypeNode::new(
+            "vaults",
+            ArrayTypeNode::prefixed(DefinedTypeLinkNode::new("vault"), NumberTypeNode::le(U32)),
+        )]);
+
+        let idl = RootNode::new(
+            ProgramNode::new("p", "11111111111111111111111111111111")
+                .add_account(AccountNode::new("vault", vault))
+                .add_defined_type(DefinedTypeNode::new("holder", holder)),
+        );
+
+        let ir = build_schema_ir(&idl, &[]);
+
+        assert_eq!(
+            ir.min_wire_size(&TypeNode::Link(DefinedTypeLinkNode::new("vault"))),
+            8
+        );
     }
 }

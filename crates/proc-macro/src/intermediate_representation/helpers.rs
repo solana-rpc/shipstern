@@ -162,13 +162,6 @@ pub fn materialize_type(
         },
 
         T::Array(array) => {
-            let outer_label = match &*array.count {
-                codama_nodes::CountNode::Fixed(fixed) => {
-                    LabelIr::FixedArray(crate::utils::as_index(fixed.value))
-                },
-                _ => LabelIr::Repeated,
-            };
-
             // Array<struct> can use the field helper directly. More complex
             // items get a distinct name so nested arrays do not collide with
             // their enclosing wrapper.
@@ -178,6 +171,20 @@ pub fn materialize_type(
                 format!("{}Item", base_name)
             };
             let (inner_label, inner_type) = materialize_type(&inner_base, &array.item, ir, kind);
+
+            // After the item, so an unsupported item fails with its own message.
+            let outer_label = match &*array.count {
+                codama_nodes::CountNode::Fixed(fixed) => {
+                    LabelIr::FixedArray(crate::utils::as_index(fixed.value))
+                },
+                codama_nodes::CountNode::Prefixed(prefixed) => {
+                    counted_list_label(base_name, prefixed, &array.item, ir)
+                },
+                codama_nodes::CountNode::Remainder(_) => panic!(
+                    "list `{base_name}`: remainderCountNode is not supported; generated parsers \
+                     read a u32 LE count"
+                ),
+            };
 
             if matches!(inner_label, LabelIr::Singular) {
                 return (outer_label, inner_type);
@@ -227,6 +234,35 @@ pub fn materialize_type(
 
         other => ir.resolve_field(LabelIr::Singular, map_type(other)),
     }
+}
+
+/// The label of a list with a count prefix. Generated parsers read the count as a u32 LE, and
+/// an item that can read no input must be zero-sized in Rust, so that borsh rejects the list.
+fn counted_list_label(
+    base_name: &str,
+    prefixed: &codama_nodes::PrefixedCountNode,
+    item: &codama_nodes::TypeNode,
+    ir: &SchemaIr,
+) -> LabelIr {
+    use codama_nodes::{Endianness, NestedTypeNodeTrait, NumberFormat};
+
+    let prefix = prefixed.prefix.get_nested_type_node();
+
+    assert!(
+        prefix.format == NumberFormat::U32 && prefix.endian == Endianness::Le,
+        "list `{base_name}`: unsupported count prefix {:?} {:?}; generated parsers read a u32 LE \
+         count",
+        prefix.format,
+        prefix.endian
+    );
+
+    assert!(
+        ir.min_wire_size(item) > 0 || ir.is_zero_sized_rust_type(item),
+        "list `{base_name}`: items that can read 0 bytes are not supported; the count would not \
+         be bounded by the input"
+    );
+
+    LabelIr::Repeated
 }
 
 fn option_encoding(
@@ -467,5 +503,139 @@ pub fn event_struct(
         T::FixedSize(w) => event_struct(&w.r#type),
         T::SizePrefix(w) => event_struct(&w.r#type),
         other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use codama_nodes::{
+        AmountTypeNode, ArrayTypeNode, BytesTypeNode, DefinedTypeLinkNode, FixedSizeTypeNode,
+        NumberTypeNode, OptionTypeNode, StringTypeNode, StructFieldTypeNode, StructTypeNode,
+        TypeNode, U32, U64, U8,
+    };
+
+    use super::*;
+
+    fn list_label(list: ArrayTypeNode) -> LabelIr {
+        let (label, _) = materialize_type(
+            "Items",
+            &TypeNode::Array(list),
+            &mut SchemaIr::default(),
+            &TypeKindIr::Helper,
+        );
+
+        label
+    }
+
+    fn bytes(size: usize) -> FixedSizeTypeNode<TypeNode> {
+        FixedSizeTypeNode::new(BytesTypeNode::new(), size)
+    }
+
+    /// A fixed count bounds the loop, so zero-size items are safe there.
+    #[test]
+    fn a_fixed_count_of_zero_size_items_builds() {
+        let label = list_label(ArrayTypeNode::fixed(bytes(0), 3));
+
+        assert!(matches!(label, LabelIr::FixedArray(3)));
+    }
+
+    #[test]
+    #[should_panic(expected = "list `Items`: unsupported count prefix U64 Le")]
+    fn a_u64_count_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(bytes(32), NumberTypeNode::le(U64)));
+    }
+
+    #[test]
+    #[should_panic(expected = "list `Items`: unsupported count prefix U32 Be")]
+    fn a_big_endian_count_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(bytes(32), NumberTypeNode::be(U32)));
+    }
+
+    #[test]
+    #[should_panic(expected = "list `Items`: remainderCountNode is not supported")]
+    fn a_remainder_count_fails_the_build() { list_label(ArrayTypeNode::remainder(bytes(32))); }
+
+    #[test]
+    #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
+    fn zero_size_bytes_fail_the_build() {
+        list_label(ArrayTypeNode::prefixed(bytes(0), NumberTypeNode::le(U32)));
+    }
+
+    /// An unsupported item must not be reported as an item that reads 0 bytes.
+    #[test]
+    #[should_panic(expected = "map_type not implemented for Amount")]
+    fn a_list_of_an_unsupported_item_names_the_item() {
+        list_label(ArrayTypeNode::prefixed(
+            AmountTypeNode::new(NumberTypeNode::le(U64), 2, None),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    /// An empty struct is zero-sized in Rust, and borsh's `Vec<T>` rejects it at run time.
+    #[test]
+    fn an_empty_struct_item_builds() {
+        let label = list_label(ArrayTypeNode::prefixed(
+            StructTypeNode::new(vec![]),
+            NumberTypeNode::le(U32),
+        ));
+
+        assert!(matches!(label, LabelIr::Repeated));
+    }
+
+    /// The `Vec<u8>` field makes the struct non-zero-sized, so borsh would loop on the count.
+    #[test]
+    #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
+    fn a_struct_of_zero_size_bytes_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(
+            StructTypeNode::new(vec![StructFieldTypeNode::new("pad", bytes(0))]),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    /// Each `Vec<String>` item reads 0 bytes, so a 4-byte input would push `u32::MAX` items.
+    #[test]
+    #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
+    fn a_zero_count_array_of_variable_size_items_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(
+            ArrayTypeNode::fixed(StringTypeNode::utf8(), 0),
+            NumberTypeNode::le(U32),
+        ));
+    }
+
+    #[test]
+    fn variable_size_items_with_a_prefix_build() {
+        for item in [
+            TypeNode::String(StringTypeNode::utf8()),
+            TypeNode::Option(OptionTypeNode::new(StringTypeNode::utf8())),
+            TypeNode::Array(ArrayTypeNode::prefixed(
+                StringTypeNode::utf8(),
+                NumberTypeNode::le(U32),
+            )),
+        ] {
+            let label = list_label(ArrayTypeNode::prefixed(item, NumberTypeNode::le(U32)));
+
+            assert!(matches!(label, LabelIr::Repeated));
+        }
+    }
+
+    /// A fixed count of 0 measures its item, so a type that holds itself must stop the recursion.
+    #[test]
+    fn a_type_that_holds_itself_stops_the_recursion() {
+        let mut ir = SchemaIr::default();
+        ir.register_defined_type(
+            "Node".to_string(),
+            TypeNode::Struct(StructTypeNode::new(vec![
+                StructFieldTypeNode::new("tag", NumberTypeNode::le(U8)),
+                StructFieldTypeNode::new(
+                    "children",
+                    ArrayTypeNode::fixed(DefinedTypeLinkNode::new("node"), 0),
+                ),
+            ])),
+        );
+
+        assert_eq!(
+            ir.min_wire_size(&TypeNode::Link(DefinedTypeLinkNode::new("node"))),
+            1
+        );
     }
 }
