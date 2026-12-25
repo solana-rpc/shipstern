@@ -5,6 +5,8 @@ use shipstern_mock::tx_fixture;
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::{check_protobuf_format, p};
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/squads_multisig_program.json");
 
 #[test]
@@ -110,4 +112,9 @@ async fn schema_matches_encoder_for_vault_transaction_create() {
         .expect("vault_transaction_create variant missing in decoded payload");
 
     assert_eq!(oneof_field.0.number(), 17);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(squads_multisig_program::SquadsMultisigProgramAccount);
 }

@@ -174,6 +174,18 @@ pub fn account_parser(
         }
     });
 
+    let mut fixed_layouts = super::fixed_layout::FixedLayouts::new(schema_ir);
+    let mut layout_accounts = Vec::new();
+    let parity_hooks = cfg!(feature = "layout-parity");
+    let count_hit = if parity_hooks {
+        quote! {
+            #[cfg(test)]
+            __LAYOUT_HITS.with(|hits| hits.set(hits.get() + 1));
+        }
+    } else {
+        quote! {}
+    };
+
     // A number key can equal another account's bytes, so its arm runs after all other arms.
     let (number_keyed, other): (Vec<_>, Vec<_>) =
         accounts.iter().partition(|account| has_number_key(account));
@@ -186,7 +198,48 @@ pub fn account_parser(
             }
         };
 
-        let account_ident = format_ident!("{}", crate::utils::to_pascal_case(&account.name));
+        let account_name = crate::utils::to_pascal_case(&account.name);
+        let account_ident = format_ident!("{}", account_name);
+
+        // Constant-offset decode for a fixed-size account. On `None` the arm
+        // falls through to Borsh, so errors stay the same.
+        let mut render_fast_path = |body: TokenStream,
+                             start: usize,
+                             min_len: usize,
+                             disc_offset: usize,
+                             disc: &[u8]| {
+            let Some(size) = fixed_layouts.account(&account_name) else {
+                return quote! {};
+            };
+            let Some(end) = start.checked_add(size) else {
+                return quote! {};
+            };
+            let sample_len = crate::utils::unsuffixed(end.max(min_len) as u64);
+            let disc_offset = crate::utils::unsuffixed(disc_offset as u64);
+            let size = crate::utils::unsuffixed(size as u64);
+
+            layout_accounts.push(quote! {
+                (#account_name, #sample_len, #disc_offset, &[#(#disc),*])
+            });
+
+            quote! {
+                if LAYOUT {
+                    if let ::core::option::Option::Some(parsed) =
+                        #body.first_chunk::<#size>().and_then(#account_ident::__layout_read)
+                    {
+                        #count_hit
+
+                        return Ok(#account_struct_ident {
+                            account: #account_mod_ident::Account::#account_ident(parsed),
+                        });
+                    }
+
+                    if !FALLBACK {
+                        return Err(ParseError::from("fixed layout rejected the account".to_owned()));
+                    }
+                }
+            }
+        };
 
         // A key that cannot match fails the build.
         let reject = |reason: &str| {
@@ -213,17 +266,22 @@ pub fn account_parser(
                         );
                         let end =
                             crate::utils::unsuffixed((offset_at + discriminator.len()) as u64);
+                        let end_at = offset_at + discriminator.len();
 
                         let fields = &unwrap_nested_struct(&account.data).fields;
-                        let body = if struct_holds_tag(fields, node, schema_ir) {
-                            quote! { data[..] }
+                        let (start, body) = if struct_holds_tag(fields, node, schema_ir) {
+                            (0, quote! { data[..] })
                         } else {
-                            quote! { data[#end..] }
+                            (end_at, quote! { data[#end..] })
                         };
+                        let fast_path =
+                            render_fast_path(body.clone(), start, end_at, offset_at, &discriminator);
 
                         let arm = quote! {
                             if let Some(slice) = data.get(#offset..#end) {
                                 if slice == &[#(#discriminator),*] {
+                                    #fast_path
+
                                     match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                         Ok(parsed) => {
                                             return Ok(#account_struct_ident {
@@ -244,16 +302,21 @@ pub fn account_parser(
                     ValueNode::Bytes(bytes) => {
                         let discriminator = decode_discriminator_bytes(bytes);
                         let end = crate::utils::unsuffixed((offset_at + discriminator.len()) as u64);
+                        let end_at = offset_at + discriminator.len();
 
-                        let body = if struct_fills_account(account, schema_ir) {
-                            quote! { data[..] }
+                        let (start, body) = if struct_fills_account(account, schema_ir) {
+                            (0, quote! { data[..] })
                         } else {
-                            quote! { data[#end..] }
+                            (end_at, quote! { data[#end..] })
                         };
+                        let fast_path =
+                            render_fast_path(body.clone(), start, end_at, offset_at, &discriminator);
 
                         let arm = quote! {
                             if let Some(slice) = data.get(#offset..#end) {
                                 if slice == &[#(#discriminator),*] {
+                                    #fast_path
+
                                     match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                         Ok(parsed) => {
                                             return Ok(#account_struct_ident {
@@ -320,14 +383,6 @@ pub fn account_parser(
 
                 let end = crate::utils::unsuffixed((offset_at + size) as u64);
 
-                // The struct starts after the fields that it leaves out.
-                let prefix_len = discriminator_prefix_len(
-                    &struct_node.fields,
-                    &account.discriminators,
-                    schema_ir,
-                );
-                let body = if prefix_len > 0 { quote! { data[#end..] } } else { quote! { data[..] } };
-
                 // Empty discriminator (size 0) matches any data — skip the
                 // byte comparison and match unconditionally on data length.
                 let disc_check = if discriminator.is_empty() {
@@ -336,9 +391,34 @@ pub fn account_parser(
                     quote! { slice == &[#(#discriminator),*] }
                 };
 
+                // The parser compares a `size`-wide slice against the decoded
+                // default bytes, so a length mismatch can never match. Render no
+                // fast path and expose no constant for such a discriminator.
+                let disc_fits = discriminator.len() == size;
+
+                // The struct starts after the fields that it leaves out.
+                let prefix_len = discriminator_prefix_len(
+                    &struct_node.fields,
+                    &account.discriminators,
+                    schema_ir,
+                );
+                let (start, body) = if prefix_len > 0 {
+                    (offset_at + size, quote! { data[#end..] })
+                } else {
+                    (0, quote! { data[..] })
+                };
+
+                let fast_path = if disc_fits {
+                    render_fast_path(body.clone(), start, offset_at + size, offset_at, &discriminator)
+                } else {
+                    quote! {}
+                };
+
                 let arm = quote! {
                     if let Some(slice) = data.get(#offset..#end) {
                         if #disc_check {
+                            #fast_path
+
                             match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                 Ok(parsed) => {
                                     return Ok(#account_struct_ident {
@@ -351,10 +431,7 @@ pub fn account_parser(
                     }
                 };
 
-                // The parser compares a `size`-wide slice against the decoded
-                // default bytes, so a length mismatch can never match. Expose no
-                // constant for a discriminator the parser cannot honor.
-                let disc_const = if discriminator.len() == size {
+                let disc_const = if disc_fits {
                     discriminator_consts(&account_ident, &discriminator, &offset)
                 } else {
                     None
@@ -365,10 +442,19 @@ pub fn account_parser(
 
             // Handle accounts based on size only (e.g the account is 558 Bytes long)
             DiscriminatorNode::Size(node) => {
+                let fast_path = render_fast_path(
+                    quote! { data },
+                    0,
+                    crate::utils::as_index(node.size),
+                    0,
+                    &[],
+                );
                 let size = crate::utils::unsuffixed(node.size);
 
                 let arm = quote! {
                     if data.len() == #size {
+                        #fast_path
+
                         match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &data[..]) {
                             Ok(parsed) => {
                                 return Ok(#account_struct_ident {
@@ -389,6 +475,39 @@ pub fn account_parser(
         account_entries.unzip();
 
     let account_disc_consts = account_disc_consts.into_iter().flatten();
+    let layout_reads = fixed_layouts.into_items();
+
+    // Hooks for the parity tests in `tests/proc-macro`. The feature keeps them
+    // out of user crates.
+    let parity_items = if parity_hooks {
+        quote! {
+            #[cfg(test)]
+            ::std::thread_local! {
+                pub static __LAYOUT_HITS: ::core::cell::Cell<usize> =
+                    const { ::core::cell::Cell::new(0) };
+            }
+
+            #[cfg(test)]
+            impl #account_struct_ident {
+                /// Accounts that decode with constant-offset reads before Borsh, as
+                /// (name, sample length, discriminator offset, discriminator).
+                pub const __LAYOUT_ACCOUNTS: &'static [(&'static str, usize, usize, &'static [u8])] =
+                    &[#(#layout_accounts),*];
+
+                /// Decode with Borsh only.
+                pub fn __try_unpack_borsh(data: &[u8]) -> ParseResult<Self> {
+                    Self::try_unpack_inner::<false, true>(data)
+                }
+
+                /// Decode `__LAYOUT_ACCOUNTS` without the Borsh fallback.
+                pub fn __try_unpack_layout(data: &[u8]) -> ParseResult<Self> {
+                    Self::try_unpack_inner::<true, false>(data)
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
 
     let serde_derive = quote! {
         #[cfg_attr(feature = "serde", derive(::serde::Serialize, ::serde::Deserialize))]
@@ -467,17 +586,25 @@ pub fn account_parser(
 
         #proto_impls
 
+        #layout_reads
+
         impl #account_struct_ident {
             pub fn try_unpack(data: &[u8]) -> ParseResult<Self> {
-                Self::try_unpack_inner(data)
+                Self::try_unpack_inner::<true, true>(data)
             }
 
-            fn try_unpack_inner(data: &[u8]) -> ParseResult<Self> {
+            /// `LAYOUT` tries the constant-offset read first. `FALLBACK` sends a
+            /// fixed account that the read rejects on to Borsh.
+            fn try_unpack_inner<const LAYOUT: bool, const FALLBACK: bool>(
+                data: &[u8],
+            ) -> ParseResult<Self> {
                 #(#account_matches)*
 
                 Err(ParseError::from(#parser_error_msg.to_owned()))
             }
         }
+
+        #parity_items
 
         #[derive(Debug, Copy, Clone)]
         pub struct AccountParser;
@@ -507,7 +634,7 @@ pub fn account_parser(
                     return Err(ParseError::Filtered);
                 }
 
-                #account_struct_ident::try_unpack_inner(&inner.data)
+                #account_struct_ident::try_unpack(&inner.data)
             }
         }
 

@@ -1,6 +1,8 @@
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::check_protobuf_format;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/dynamic_bonding_curve.json");
 
 #[test]
@@ -43,4 +45,9 @@ fn exposes_account_discriminators() {
         hex::decode("9b0caae01efacc82").unwrap().as_slice()
     );
     assert_eq!(dynamic_bonding_curve::Config::DISCRIMINATOR_OFFSET, 0);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(dynamic_bonding_curve::DynamicBondingCurveAccount);
 }

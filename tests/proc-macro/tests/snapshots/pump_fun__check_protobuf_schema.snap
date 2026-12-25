@@ -26,6 +26,14 @@ message Shareholder {
 }
     
 message BondingCurve {
+  uint64 virtual_token_reserves = 1;
+  uint64 virtual_sol_reserves = 2;
+  uint64 real_token_reserves = 3;
+  uint64 real_sol_reserves = 4;
+  uint64 token_total_supply = 5;
+  bool complete = 6;
+  PublicKey creator = 7;
+  bool is_mayhem_mode = 8;
 }
     
 message FeeConfig {

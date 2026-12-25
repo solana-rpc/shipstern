@@ -1,6 +1,8 @@
 use shipstern_core::Pubkey;
 use shipstern_proc_macro::include_shipstern_parser;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/anchor/dex_v1.anchor.json");
 include_shipstern_parser!("../idls/anchor/anchor_external.codama.json");
 
@@ -45,4 +47,9 @@ fn a_repeated_fixed_address_is_filled() {
         accounts.non_instruction_update_with_different_ident_program,
         program
     );
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(external::ExternalAccount);
 }

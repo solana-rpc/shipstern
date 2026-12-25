@@ -1,5 +1,7 @@
 use shipstern_proc_macro::include_shipstern_parser;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/discriminator_guards.json");
 
 ///
@@ -45,4 +47,9 @@ fn guarded_accounts_still_parse() {
 
     assert_eq!(sized.amount, 7);
     assert_eq!(sized.flag, 1);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(discriminator_guards::DiscriminatorGuardsAccount);
 }

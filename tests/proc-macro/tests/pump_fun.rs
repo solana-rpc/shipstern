@@ -6,6 +6,8 @@ use shipstern_mock::{load_fixture, tx_fixture, FixtureData};
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::{check_protobuf_format, p};
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/pump_fun.json");
 
 #[test]
@@ -491,4 +493,9 @@ async fn custom_parser_skips_self_cpi_events() {
         parser.parse(&not_event).await,
         Err(ParseError::DiscriminatorNotFound(_))
     ));
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(pump_fun::PumpFunAccount);
 }

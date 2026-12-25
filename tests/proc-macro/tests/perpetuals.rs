@@ -4,6 +4,8 @@ use shipstern_mock::{account_fixture, tx_fixture};
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::{check_protobuf_format, p};
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/perpetuals.json");
 
 #[test]
@@ -16,7 +18,12 @@ fn check_protobuf_schema() {
 #[tokio::test]
 async fn parse_custody_account() {
     let parser = perpetuals::AccountParser;
+    let hits = || perpetuals::__LAYOUT_HITS.with(|hits| hits.get());
+    let before = hits();
     let account = account_fixture!("7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz", &parser);
+
+    // Borsh gives the same values, so only the count shows that the fast read ran.
+    assert_eq!(hits(), before + 1, "the parser skipped the fast read");
 
     let custody = match account.account {
         perpetuals::account::Account::Custody(c) => c,
@@ -542,5 +549,34 @@ fn shifted_account_list_is_not_filled() {
             perpetuals::Instructions::SET_TOKEN_LEDGER_DISCRIMINATOR,
         ),
         "Account does not exist at index 2"
+    );
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    let path = shipstern_mock::fixture_path("7xS2gz2bTp3fwCC7knJvUWTEU9Tycczu6VhJYKgi1wdz")
+        .expect("fixture path");
+    let shipstern_mock::FixtureData::Account(custody) =
+        shipstern_mock::read_fixture(&path).expect("fixture loads")
+    else {
+        panic!("custody is not an account fixture");
+    };
+
+    // A sizer change must not drop an account from the fast read without a test change.
+    let fast: Vec<&str> = perpetuals::PerpetualsAccount::__LAYOUT_ACCOUNTS
+        .iter()
+        .map(|(name, ..)| *name)
+        .collect();
+    assert_eq!(fast, [
+        "BorrowPosition",
+        "Custody",
+        "Position",
+        "StakeInfo",
+        "TokenLedger"
+    ]);
+
+    layout_parity::check_layout_parity!(
+        perpetuals::PerpetualsAccount,
+        custody.account.expect("account").data,
     );
 }

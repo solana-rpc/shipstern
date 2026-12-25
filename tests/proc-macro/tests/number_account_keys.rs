@@ -31,6 +31,16 @@ fn number_keys_select_the_account() {
     ));
 }
 
+/// The fixed layout starts at the kept key, also when bytes follow the struct.
+#[test]
+fn a_kept_key_is_read_from_a_padded_account() {
+    let Account::Keyed(keyed) = unpack(&[1, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0]) else {
+        panic!("expected Keyed");
+    };
+
+    assert_eq!((keyed.key, keyed.amount), (513, 5));
+}
+
 /// Mainnet account CC7XEhUUko1saNtEAXxo4jTSeDrDQ7ovT3NqVNihaUf of the Token ACL program.
 #[test]
 fn a_token_acl_mint_config_decodes() {

@@ -4,6 +4,7 @@ const ANCHOR_EVENT_IX_TAG: u64 = 0x1d9a_cb51_2ea5_45e4;
 
 pub mod account_parser;
 pub mod event_parser;
+mod fixed_layout;
 pub mod instruction_parser;
 mod manual_prost;
 pub mod program_pubkey;
