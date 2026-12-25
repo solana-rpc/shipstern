@@ -25,6 +25,9 @@ mod anchor_parity_tests;
 ///
 /// Fields are auto-tagged starting at 1. Use `#[hint(...)]` on individual
 /// fields when the type can't be auto-inferred.
+///
+/// Oneof variants are also tagged starting at 1. If the parent field declares
+/// other `tags`, put `#[hint(tag = N)]` on the variants to match it.
 #[proc_macro_attribute]
 pub fn shipstern(attr: TokenStream, item: TokenStream) -> TokenStream {
     shipstern::expand(attr.into(), item.into())

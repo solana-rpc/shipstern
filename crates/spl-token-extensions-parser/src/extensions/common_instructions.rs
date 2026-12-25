@@ -116,9 +116,13 @@ pub mod common_extension_instructions {
     #[shipstern(oneof)]
     #[derive(Clone, PartialEq)]
     pub enum Instruction {
+        #[hint(tag = 2)]
         Initialize(Initialize),
+        #[hint(tag = 3)]
         Update(Update),
+        #[hint(tag = 4)]
         Enable(Enable),
+        #[hint(tag = 5)]
         Disable(Disable),
     }
 }
@@ -203,5 +207,48 @@ impl CommonExtensionInstructions {
         };
 
         Ok(msg)
+    }
+}
+
+#[cfg(all(test, feature = "proto"))]
+mod tests {
+    use prost::Message;
+    use shipstern_proto::parser::token_extensions as published;
+
+    use super::{common_extension_instructions::Instruction, CommonExtensionInstructions};
+
+    #[test]
+    fn each_variant_uses_its_published_field_number() {
+        use published::common_extension_instructions::Instruction as Published;
+
+        let cases = [
+            (
+                Published::Initialize(Default::default()),
+                Instruction::Initialize(Default::default()),
+            ),
+            (
+                Published::Update(Default::default()),
+                Instruction::Update(Default::default()),
+            ),
+            (
+                Published::Enable(Default::default()),
+                Instruction::Enable(Default::default()),
+            ),
+            (
+                Published::Disable(Default::default()),
+                Instruction::Disable(Default::default()),
+            ),
+        ];
+
+        for (published, expected) in cases {
+            let bytes = published::CommonExtensionInstructions {
+                extension: 3,
+                instruction: Some(published),
+            }
+            .encode_to_vec();
+
+            let decoded = CommonExtensionInstructions::decode(bytes.as_slice()).unwrap();
+            assert_eq!(decoded.instruction, Some(expected));
+        }
     }
 }
