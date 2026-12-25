@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use codama_nodes::{NestedTypeNodeTrait, NumberFormat, TypeNode};
 
+use crate::render::instruction_parser::try_number_discriminator_bytes;
+
 #[derive(Debug, Clone, Default)]
 pub struct SchemaIr {
     pub types: Vec<TypeIr>,
@@ -273,20 +275,16 @@ impl SchemaIr {
         type_node: &TypeNode,
         visiting_links: &mut HashSet<String>,
     ) -> Option<usize> {
-        use codama_nodes::{CountNode, DefaultValueStrategy, TypeNode as T};
+        use codama_nodes::{CountNode, TypeNode as T};
 
         match type_node {
             T::Boolean(_) => Some(1),
             T::PublicKey(_) => Some(32),
             T::Number(number) => number_wire_size(number.format),
             T::FixedSize(fixed) => Some(fixed.size),
-            T::Struct(struct_type) => struct_type
-                .fields
-                .iter()
-                .filter(|field| field.default_value_strategy != Some(DefaultValueStrategy::Omitted))
-                .try_fold(0usize, |size, field| {
-                    size.checked_add(self.fixed_size_of_type_inner(&field.r#type, visiting_links)?)
-                }),
+            T::Struct(struct_type) => struct_type.fields.iter().try_fold(0usize, |size, field| {
+                size.checked_add(self.fixed_size_of_type_inner(&field.r#type, visiting_links)?)
+            }),
             T::Tuple(tuple) => tuple.items.iter().try_fold(0usize, |size, item| {
                 size.checked_add(self.fixed_size_of_type_inner(item, visiting_links)?)
             }),
@@ -329,7 +327,7 @@ impl SchemaIr {
         type_node: &TypeNode,
         visiting_links: &mut HashSet<String>,
     ) -> usize {
-        use codama_nodes::{DefaultValueStrategy, NestedTypeNodeTrait, TypeNode as T};
+        use codama_nodes::{NestedTypeNodeTrait, TypeNode as T};
 
         match type_node {
             T::Boolean(_) => 1,
@@ -347,13 +345,9 @@ impl SchemaIr {
                 number_min_wire_size(enum_type.size.get_nested_type_node().format)
             },
 
-            T::Struct(struct_type) => struct_type
-                .fields
-                .iter()
-                .filter(|field| field.default_value_strategy != Some(DefaultValueStrategy::Omitted))
-                .fold(0, |size, field| {
-                    size.saturating_add(self.min_wire_size_inner(&field.r#type, visiting_links))
-                }),
+            T::Struct(struct_type) => struct_type.fields.iter().fold(0, |size, field| {
+                size.saturating_add(self.min_wire_size_inner(&field.r#type, visiting_links))
+            }),
             T::Tuple(tuple) => tuple.items.iter().fold(0, |size, item| {
                 size.saturating_add(self.min_wire_size_inner(item, visiting_links))
             }),
@@ -411,13 +405,12 @@ impl SchemaIr {
         type_node: &TypeNode,
         visiting_links: &mut HashSet<String>,
     ) -> bool {
-        use codama_nodes::{DefaultValueStrategy, TypeNode as T};
+        use codama_nodes::TypeNode as T;
 
         match type_node {
             T::Struct(struct_type) => struct_type
                 .fields
                 .iter()
-                .filter(|field| field.default_value_strategy != Some(DefaultValueStrategy::Omitted))
                 .all(|field| self.is_zero_sized_rust_type_inner(&field.r#type, visiting_links)),
             T::Tuple(tuple) => tuple
                 .items
@@ -439,6 +432,91 @@ impl SchemaIr {
             },
             _ => false,
         }
+    }
+
+    /// Whether the type is an enum, or a link to one, that writes a variant as the bytes `tag`.
+    pub fn is_enum_with_tag(&self, type_node: &TypeNode, tag: &[u8]) -> bool {
+        use codama_nodes::EnumVariantTypeNode as V;
+
+        let type_node = match type_node {
+            TypeNode::Link(link) => self
+                .defined_type_nodes
+                .get(&crate::utils::to_pascal_case(&link.name)),
+            other => Some(other),
+        };
+
+        let Some(TypeNode::Enum(enum_type)) = type_node else {
+            return false;
+        };
+
+        let size = TypeNode::Number(enum_type.size.get_nested_type_node().clone());
+
+        enum_type
+            .variants
+            .iter()
+            .enumerate()
+            .any(|(index, variant)| {
+                let discriminator = match variant {
+                    V::Empty(v) => v.discriminator,
+                    V::Struct(v) => v.discriminator,
+                    V::Tuple(v) => v.discriminator,
+                };
+                let value = discriminator.map_or(index as u64, u64::from);
+
+                try_number_discriminator_bytes(&size, value).is_ok_and(|bytes| bytes == tag)
+            })
+    }
+
+    /// Whether the type holds a value that generated parsers read with another width than the IDL
+    /// gives it: they read a u32 LE length for bytes or a string with no size, one byte for every
+    /// bool, and a string for every size prefix that is not around bytes.
+    pub fn has_misread_width(&self, type_node: &TypeNode) -> bool {
+        self.has_misread_width_inner(type_node, &mut HashSet::new())
+    }
+
+    fn has_misread_width_inner(&self, type_node: &TypeNode, seen: &mut HashSet<String>) -> bool {
+        use codama_nodes::{EnumVariantTypeNode as V, NestedTypeNodeTrait, TypeNode as T};
+
+        let children: Vec<&TypeNode> = match type_node {
+            T::Bytes(_) | T::String(_) => return true,
+            T::Boolean(flag) => {
+                return number_wire_size(flag.size.get_nested_type_node().format) != Some(1)
+            },
+            T::SizePrefix(sized) => return !matches!(*sized.r#type, T::Bytes(_) | T::String(_)),
+
+            T::Struct(data) => data.fields.iter().map(|field| &*field.r#type).collect(),
+            T::Tuple(tuple) => tuple.items.iter().collect(),
+            T::Option(option) => vec![&*option.item],
+            T::Array(array) => vec![&*array.item],
+            T::Set(set) => vec![&*set.item],
+            T::Map(map) => vec![&*map.key, &*map.value],
+
+            T::Enum(enum_type) => enum_type
+                .variants
+                .iter()
+                .flat_map(|variant| match variant {
+                    V::Struct(v) => {
+                        let data = v.r#struct.get_nested_type_node();
+                        data.fields.iter().map(|field| &*field.r#type).collect()
+                    },
+                    V::Tuple(v) => v.tuple.get_nested_type_node().items.iter().collect(),
+                    V::Empty(_) => Vec::new(),
+                })
+                .collect(),
+
+            T::Link(link) => {
+                let name = crate::utils::to_pascal_case(&link.name);
+                let linked = self.defined_type_nodes.get(&name);
+
+                linked.filter(|_| seen.insert(name)).into_iter().collect()
+            },
+
+            _ => Vec::new(),
+        };
+
+        children
+            .into_iter()
+            .any(|child| self.has_misread_width_inner(child, seen))
     }
 
     /// Insert a generated helper type, allocating a numeric suffix when its

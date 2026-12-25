@@ -5,6 +5,11 @@ use codama_nodes::{
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
+use crate::intermediate_representation::{
+    helpers::{discriminator_prefix_len, struct_holds_tag, unwrap_nested_struct},
+    SchemaIr,
+};
+
 fn decode_discriminator_bytes(bytes: &codama_nodes::BytesValueNode) -> Vec<u8> {
     match bytes.encoding {
         codama_nodes::BytesEncoding::Base16 => {
@@ -19,6 +24,18 @@ fn decode_discriminator_bytes(bytes: &codama_nodes::BytesValueNode) -> Vec<u8> {
             .expect("decode base64 discriminator"),
         codama_nodes::BytesEncoding::Utf8 => bytes.data.as_bytes().to_vec(),
     }
+}
+
+///
+/// Whether the struct covers every byte of the account, its discriminator included.
+///
+fn struct_fills_account(account: &codama_nodes::AccountNode, ir: &SchemaIr) -> bool {
+    let data = unwrap_nested_struct(&account.data);
+    let size = ir.fixed_size_of_type(&TypeNode::Struct(data.clone()));
+
+    size.is_some()
+        && size == account.size.map(crate::utils::as_index)
+        && discriminator_prefix_len(&data.fields, &account.discriminators, ir) == 0
 }
 
 ///
@@ -49,6 +66,22 @@ fn discriminator_consts(
             pub const DISCRIMINATOR_OFFSET: usize = #offset;
         }
     })
+}
+
+/// Whether the account is matched by a field with a number type, such as a Shank `u8` key.
+fn has_number_key(account: &codama_nodes::AccountNode) -> bool {
+    let Some(DiscriminatorNode::Field(node)) = account.discriminators.first() else {
+        return false;
+    };
+
+    let NestedTypeNode::Value(data) = &account.data else {
+        return false;
+    };
+
+    data.fields
+        .iter()
+        .find(|field| field.name == node.name)
+        .is_some_and(|field| matches!(*field.r#type, TypeNode::Number(_)))
 }
 
 /// The proto field tag of the account at `index`. The `.proto` schema uses it too.
@@ -100,6 +133,7 @@ pub(super) fn account_tag(index: usize) -> u32 { (index + 1) as u32 }
 pub fn account_parser(
     program_name_camel: &CamelCaseString,
     accounts: &[codama_nodes::AccountNode],
+    schema_ir: &SchemaIr,
 ) -> TokenStream {
     let program_name = crate::utils::to_pascal_case(program_name_camel);
 
@@ -140,7 +174,11 @@ pub fn account_parser(
         }
     });
 
-    let account_entries = accounts.iter().filter_map(|account| {
+    // A number key can equal another account's bytes, so its arm runs after all other arms.
+    let (number_keyed, other): (Vec<_>, Vec<_>) =
+        accounts.iter().partition(|account| has_number_key(account));
+
+    let account_entries = other.into_iter().chain(number_keyed).filter_map(|account| {
         let discriminator = match account.discriminators.first() {
             Some(d) => d,
             None => {
@@ -150,6 +188,13 @@ pub fn account_parser(
 
         let account_ident = format_ident!("{}", crate::utils::to_pascal_case(&account.name));
 
+        // A key that cannot match fails the build.
+        let reject = |reason: &str| {
+            let message = format!("account `{}`: {reason}", *account.name);
+
+            (quote! { compile_error!(#message); }, None)
+        };
+
         Some(match discriminator {
             // Handle constant discriminators.
             DiscriminatorNode::Constant(node) => {
@@ -157,11 +202,9 @@ pub fn account_parser(
                 let offset = crate::utils::unsuffixed(offset_at as u64);
 
                 match node.constant.value.as_ref() {
-                    // Preserve numeric discriminator behavior for layouts that include the
-                    // discriminator in the account struct (for example SPL Governance).
                     ValueNode::Number(nn) => {
                         let Number::UnsignedInteger(value) = nn.number else {
-                            return None;
+                            return Some(reject("a negative or decimal number key is not supported"));
                         };
 
                         let discriminator = super::instruction_parser::number_discriminator_bytes(
@@ -171,10 +214,17 @@ pub fn account_parser(
                         let end =
                             crate::utils::unsuffixed((offset_at + discriminator.len()) as u64);
 
+                        let fields = &unwrap_nested_struct(&account.data).fields;
+                        let body = if struct_holds_tag(fields, node, schema_ir) {
+                            quote! { data[..] }
+                        } else {
+                            quote! { data[#end..] }
+                        };
+
                         let arm = quote! {
                             if let Some(slice) = data.get(#offset..#end) {
                                 if slice == &[#(#discriminator),*] {
-                                    match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &data[..]) {
+                                    match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                         Ok(parsed) => {
                                             return Ok(#account_struct_ident {
                                                 account: #account_mod_ident::Account::#account_ident(parsed),
@@ -189,15 +239,22 @@ pub fn account_parser(
                         (arm, discriminator_consts(&account_ident, &discriminator, &offset))
                     },
 
-                    // Byte discriminators are a prefix and are not part of the account struct.
+                    // Byte discriminators are a prefix, unless the account's size shows that the
+                    // struct holds them.
                     ValueNode::Bytes(bytes) => {
                         let discriminator = decode_discriminator_bytes(bytes);
                         let end = crate::utils::unsuffixed((offset_at + discriminator.len()) as u64);
 
+                        let body = if struct_fills_account(account, schema_ir) {
+                            quote! { data[..] }
+                        } else {
+                            quote! { data[#end..] }
+                        };
+
                         let arm = quote! {
                             if let Some(slice) = data.get(#offset..#end) {
                                 if slice == &[#(#discriminator),*] {
-                                    match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &data[#end..]) {
+                                    match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                         Ok(parsed) => {
                                             return Ok(#account_struct_ident {
                                                 account: #account_mod_ident::Account::#account_ident(parsed),
@@ -216,7 +273,7 @@ pub fn account_parser(
                 }
             },
 
-            // Handle multi-byte discriminators (like Anchor's 8 byte discriminators)
+            // Fixed-size bytes (Anchor's 8 byte discriminators) or a number (a Shank `u8` key).
             DiscriminatorNode::Field(node) => {
                 let offset_at = crate::utils::as_index(node.offset);
                 let offset = crate::utils::unsuffixed(offset_at as u64);
@@ -234,30 +291,42 @@ pub fn account_parser(
                     }
                 };
 
-                // Skip if discriminator field isn't fixed-size bytes
-                let TypeNode::FixedSize(fixed_size_node) = &*field.r#type else {
-                    return None;
-                };
+                // Skip if the field has no default, or one of another kind than its type
+                let (size, discriminator) = match (&*field.r#type, (*field.default_value).as_ref()?) {
+                    (TypeNode::FixedSize(fixed), ValueNode::Bytes(bytes)) => {
+                        (fixed.size, decode_discriminator_bytes(bytes))
+                    },
 
-                let size = fixed_size_node.size;
-
-                // Skip if no default value
-                let default_value = match field.default_value.as_ref() {
-                    Some(v) => v,
-                    None => {
+                    // A misread field would decode to wrong values, so the account stays unknown.
+                    (TypeNode::Number(_), ValueNode::Number(_))
+                        if schema_ir.has_misread_width(&TypeNode::Struct(struct_node.clone())) =>
+                    {
                         return None;
-                    }
-                };
+                    },
 
-                // Skip if default value isn't bytes
-                let ValueNode::Bytes(bytes) = default_value else {
-                    return None;
-                };
+                    (ty @ TypeNode::Number(_), ValueNode::Number(nn)) => {
+                        let Number::UnsignedInteger(value) = nn.number else {
+                            return Some(reject("a negative or decimal number key is not supported"));
+                        };
 
-                // Decode expected discriminator bytes
-                let discriminator = decode_discriminator_bytes(bytes);
+                        match super::instruction_parser::try_number_discriminator_bytes(ty, value) {
+                            Ok(bytes) => (bytes.len(), bytes),
+                            Err(reason) => return Some(reject(&reason)),
+                        }
+                    },
+
+                    _ => return None,
+                };
 
                 let end = crate::utils::unsuffixed((offset_at + size) as u64);
+
+                // The struct starts after the fields that it leaves out.
+                let prefix_len = discriminator_prefix_len(
+                    &struct_node.fields,
+                    &account.discriminators,
+                    schema_ir,
+                );
+                let body = if prefix_len > 0 { quote! { data[#end..] } } else { quote! { data[..] } };
 
                 // Empty discriminator (size 0) matches any data — skip the
                 // byte comparison and match unconditionally on data length.
@@ -270,7 +339,7 @@ pub fn account_parser(
                 let arm = quote! {
                     if let Some(slice) = data.get(#offset..#end) {
                         if #disc_check {
-                            match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &data[#end..]) {
+                            match <#account_ident as ::borsh::BorshDeserialize>::deserialize(&mut &#body) {
                                 Ok(parsed) => {
                                     return Ok(#account_struct_ident {
                                         account: #account_mod_ident::Account::#account_ident(parsed),

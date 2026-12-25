@@ -1,8 +1,8 @@
 use codama_nodes::EventNode;
 
 use crate::intermediate_representation::{
-    helpers::build_fields_ir, FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, ScalarIr,
-    SchemaIr, TypeIr, TypeKindIr,
+    helpers::{build_fields_ir, event_prefix_len},
+    FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, ScalarIr, SchemaIr, TypeIr, TypeKindIr,
 };
 
 ///
@@ -20,15 +20,28 @@ use crate::intermediate_representation::{
 ///
 /// This mirrors the `Instructions` dispatch for instructions.
 ///
-pub fn build_events_schema(events: &[EventNode], ir: &mut SchemaIr) {
-    for ev in events {
-        build_event_messages(ev, ir);
+pub fn build_events_schema(
+    events: &[EventNode],
+    envelope: Option<&crate::parse::ProgramEnvelope>,
+    ir: &mut SchemaIr,
+) {
+    let envelopes = envelope.map_or_else(
+        || vec![None; events.len()],
+        |program| program.resolve(events),
+    );
+
+    for (ev, envelope) in events.iter().zip(envelopes) {
+        build_event_messages(ev, envelope, ir);
     }
 
     build_event_dispatch_oneof(events, ir);
 }
 
-fn build_event_messages(ev: &EventNode, ir: &mut SchemaIr) {
+fn build_event_messages(
+    ev: &EventNode,
+    envelope: Option<&crate::parse::CpiEventEnvelope>,
+    ir: &mut SchemaIr,
+) {
     let ev_name = crate::utils::to_pascal_case(&ev.name);
 
     let accounts_name = format!("{ev_name}Accounts");
@@ -50,7 +63,10 @@ fn build_event_messages(ev: &EventNode, ir: &mut SchemaIr) {
     });
 
     let struct_node = crate::intermediate_representation::helpers::unwrap_event_struct(&ev.data);
-    let arg_fields = build_fields_ir(&args_name, &struct_node.fields, ir, TypeKindIr::Helper);
+    let fields = &struct_node.fields;
+
+    let prefix_len = event_prefix_len(fields, &ev.discriminators, envelope, ir);
+    let arg_fields = build_fields_ir(&args_name, fields, prefix_len, ir, TypeKindIr::Helper);
 
     ir.types.push(TypeIr {
         name: args_name.clone(),

@@ -1,0 +1,106 @@
+{
+  "kind": "rootNode",
+  "standard": "codama",
+  "version": "1.6.0",
+  "program": {
+    "kind": "programNode",
+    "name": "externalSignatureProgram",
+    "publicKey": "ExtSgUPtP3JyKUysFw2S5fpL5fWfUPzGUQLd2bTwftXN",
+    "version": "0.1.0",
+    "accounts": [
+      {
+        "kind": "accountNode",
+        "name": "p256WebauthnAccount",
+        "size": 152,
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "defaultValueStrategy": "omitted",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "scheme",
+              "defaultValueStrategy": "omitted",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 0 }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "reserved",
+              "defaultValueStrategy": "omitted",
+              "type": { "kind": "fixedSizeTypeNode", "size": 2, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "numberValueNode", "number": 0 }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "rpIdLen",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "rpId",
+              "type": { "kind": "fixedSizeTypeNode", "size": 32, "type": { "kind": "bytesTypeNode" } }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "rpIdHash",
+              "type": { "kind": "fixedSizeTypeNode", "size": 32, "type": { "kind": "bytesTypeNode" } }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "publicKeyX",
+              "type": { "kind": "fixedSizeTypeNode", "size": 32, "type": { "kind": "bytesTypeNode" } }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "publicKeyYParity",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "padding",
+              "defaultValueStrategy": "omitted",
+              "type": { "kind": "fixedSizeTypeNode", "size": 2, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "numberValueNode", "number": 0 }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sessionKeyPublicKey",
+              "type": { "kind": "publicKeyTypeNode" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "sessionKeyExpiration",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "counter",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "value": { "kind": "numberValueNode", "number": 1 }
+            }
+          }
+        ]
+      }
+    ],
+    "instructions": [],
+    "definedTypes": [],
+    "errors": []
+  },
+  "additionalPrograms": []
+}

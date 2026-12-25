@@ -1,0 +1,402 @@
+{
+  "kind": "rootNode",
+  "standard": "codama",
+  "version": "1.6.0",
+  "program": {
+    "kind": "programNode",
+    "name": "omittedFields",
+    "publicKey": "11111111111111111111111111111111",
+    "version": "0.1.0",
+    "accounts": [
+      {
+        "kind": "accountNode",
+        "name": "fieldKey",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "bytesValueNode", "data": "b1", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "accountNode",
+        "name": "laterKey",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "bytesValueNode", "data": "b2", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "version", "offset": 1 }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "constant",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "bytesValueNode", "data": "b3", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "value": { "kind": "bytesValueNode", "data": "b3", "encoding": "base16" }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "constantWithoutField",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "value": { "kind": "bytesValueNode", "data": "b4", "encoding": "base16" }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "bareConstant",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "bytesTypeNode" },
+              "defaultValue": { "kind": "bytesValueNode", "data": "b5", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "bytesTypeNode" },
+              "value": { "kind": "bytesValueNode", "data": "b5", "encoding": "base16" }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "offsetConstant",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 9 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "bytesValueNode", "data": "b6", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 1,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "fixedSizeTypeNode", "size": 1, "type": { "kind": "bytesTypeNode" } },
+              "value": { "kind": "bytesValueNode", "data": "b6", "encoding": "base16" }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "shortConstant",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "numberTypeNode", "format": "shortU16", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 85 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "numberTypeNode", "format": "shortU16", "endian": "le" },
+              "value": { "kind": "numberValueNode", "number": 85 }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "size",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [{ "kind": "sizeDiscriminatorNode", "size": 9 }]
+      }
+    ],
+    "instructions": [
+      {
+        "kind": "instructionNode",
+        "name": "touch",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u32", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 7 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "version",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 1 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "numberTypeNode", "format": "u32", "endian": "le" },
+              "value": { "kind": "numberValueNode", "number": 7 }
+            }
+          }
+        ]
+      }
+    ],
+    "definedTypes": [
+      {
+        "kind": "definedTypeNode",
+        "name": "payload",
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "version",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "defaultValue": { "kind": "numberValueNode", "number": 1 },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "salt",
+              "type": { "kind": "bytesTypeNode" },
+              "defaultValue": { "kind": "bytesValueNode", "data": "aabb", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "value",
+              "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+            }
+          ]
+        }
+      },
+      {
+        "kind": "definedTypeNode",
+        "name": "fixedOption",
+        "type": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "value",
+              "type": {
+                "kind": "optionTypeNode",
+                "fixed": true,
+                "item": {
+                  "kind": "structTypeNode",
+                  "fields": [
+                    {
+                      "kind": "structFieldTypeNode",
+                      "name": "version",
+                      "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+                      "defaultValue": { "kind": "numberValueNode", "number": 1 },
+                      "defaultValueStrategy": "omitted"
+                    },
+                    {
+                      "kind": "structFieldTypeNode",
+                      "name": "value",
+                      "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+                    }
+                  ]
+                },
+                "prefix": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+              }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tail",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+            }
+          ]
+        }
+      }
+    ],
+    "errors": []
+  },
+  "additionalPrograms": []
+}
