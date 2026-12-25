@@ -1,9 +1,14 @@
+use std::collections::BTreeSet;
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use codama_nodes::{
-    CamelCaseString, DiscriminatorNode, Endianness, Number, NumberFormat, TypeNode, ValueNode,
+    CamelCaseString, DiscriminatorNode, Endianness, Number, NumberFormat, OptionalAccountStrategy,
+    TypeNode, ValueNode,
 };
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+
+use crate::intermediate_representation::helpers::{unwrap_event_struct, FieldLikeNode};
 
 /// A key that identifies a discriminator for collision detection.
 /// Instructions with the same key will match the same discriminator check.
@@ -22,6 +27,13 @@ impl DiscriminatorKey {
             DiscriminatorKey::Size { .. } => None,
         }
     }
+}
+
+/// One condition that an instruction's discriminators put on its data.
+#[derive(PartialEq, Eq, PartialOrd, Ord, Clone, Debug)]
+pub(crate) enum Tag {
+    Byte { at: usize, value: u8 },
+    Size(usize),
 }
 
 /// On-wire bytes of a number discriminator at its type's full width. Panics on a
@@ -172,7 +184,7 @@ fn resolve_event_field(
     ev: &codama_nodes::EventNode,
     name: &CamelCaseString,
 ) -> Option<ResolvedFieldDiscriminator> {
-    let struct_node = crate::intermediate_representation::helpers::unwrap_event_struct(&ev.data);
+    let struct_node = unwrap_event_struct(&ev.data);
 
     let field = struct_node.fields.iter().find(|f| &f.name == name)?;
 
@@ -187,7 +199,123 @@ fn resolve_event_field(
     })
 }
 
-/// Extract a discriminator key for an instruction (collision detection).
+///
+/// Every condition the instruction's discriminators set, whatever their order in the IDL.
+///
+/// ```rust, ignore
+/// // discriminators [26 @0, 1 @1, size 9] -> {Byte 26 @0, Byte 1 @1, Size 9}
+/// ```
+///
+/// `None` when the first discriminator cannot be matched: the instruction has no arm. A later one
+/// that cannot be matched is left out. Panics on conditions that no data can meet, so the build
+/// fails instead of adding an arm that never matches.
+///
+pub(crate) fn instruction_tags(ix: &codama_nodes::InstructionNode) -> Option<BTreeSet<Tag>> {
+    extract_ix_discriminator_key(ix)?;
+
+    let mut tags = BTreeSet::new();
+
+    for discriminator in &ix.discriminators {
+        if let DiscriminatorNode::Size(node) = discriminator {
+            tags.insert(Tag::Size(crate::utils::as_index(node.size)));
+            continue;
+        }
+
+        let resolved = prefix_discriminator(discriminator, |name| resolve_ix_field(ix, name));
+
+        let Some((offset, bytes)) = resolved else {
+            continue;
+        };
+
+        tags.extend(
+            bytes
+                .into_iter()
+                .zip(offset..)
+                .map(|(value, at)| Tag::Byte { at, value }),
+        );
+    }
+
+    assert!(
+        !contradict(&tags),
+        "instruction `{}`: no data can match all of its discriminators",
+        *ix.name
+    );
+
+    Some(tags)
+}
+
+/// Whether no data can meet all `tags`: two values for a byte, two sizes, or a byte past the size.
+pub(crate) fn contradict(tags: &BTreeSet<Tag>) -> bool {
+    tags.iter().any(|x| {
+        tags.iter().any(|y| match (x, y) {
+            (
+                Tag::Byte { at, value },
+                Tag::Byte {
+                    at: other_at,
+                    value: other,
+                },
+            ) => at == other_at && value != other,
+            (Tag::Byte { at, .. }, Tag::Size(size)) => at >= size,
+            (Tag::Size(size), Tag::Size(other)) => size != other,
+            (Tag::Size(_), Tag::Byte { .. }) => false,
+        })
+    })
+}
+
+///
+/// How many leading fields are omitted up to the last omitted discriminator, and the byte after
+/// it. The struct is read from there. `None` when no leading omitted field is a discriminator.
+///
+/// ```rust, ignore
+/// // [tag = 27 omitted, sub_tag = 7 omitted, amount] -> (2, 2)
+/// // [tag = 27 omitted, amount, sub_tag = 7 omitted] -> (1, 1)
+/// ```
+///
+fn omitted_tags(
+    fields: &[impl FieldLikeNode],
+    discriminators: &[DiscriminatorNode],
+    resolve_field: impl Fn(&CamelCaseString) -> Option<ResolvedFieldDiscriminator>,
+) -> Option<(usize, usize)> {
+    let tag_end = |field: &CamelCaseString| {
+        let discriminator = discriminators.iter().find(
+            |discriminator| matches!(discriminator, DiscriminatorNode::Field(node) if node.name == *field),
+        )?;
+
+        let (offset, bytes) = prefix_discriminator(discriminator, &resolve_field)?;
+
+        Some(offset + bytes.len())
+    };
+
+    fields
+        .iter()
+        .take_while(|field| field.is_omitted())
+        .enumerate()
+        .filter_map(|(index, field)| Some((index + 1, tag_end(field.name())?)))
+        .last()
+}
+
+/// [`omitted_tags`] of an instruction, whose parser matches every discriminator.
+pub(crate) fn omitted_instruction_tags(
+    ix: &codama_nodes::InstructionNode,
+) -> Option<(usize, usize)> {
+    omitted_tags(&ix.arguments, &ix.discriminators, |name| {
+        resolve_ix_field(ix, name)
+    })
+}
+
+/// The byte where the args start. A size has no bytes, and a kept field is read with the args.
+fn args_start(omitted_tags: Option<(usize, usize)>, discriminators: &[DiscriminatorNode]) -> usize {
+    match (omitted_tags, discriminators.first()) {
+        (Some((_, end)), _) => end,
+        (None, Some(constant @ DiscriminatorNode::Constant(_))) => {
+            prefix_discriminator(constant, |_| None)
+                .map_or(0, |(offset, bytes)| offset + bytes.len())
+        },
+        _ => 0,
+    }
+}
+
+/// Extract the first discriminator's key for an instruction.
 pub(crate) fn extract_ix_discriminator_key(
     ix: &codama_nodes::InstructionNode,
 ) -> Option<DiscriminatorKey> {
@@ -262,13 +390,27 @@ pub(crate) fn extract_ix_discriminator_info(
     has_args: bool,
     mod_ident: &syn::Ident,
 ) -> Option<DiscriminatorInfo> {
-    extract_discriminator_info(
-        &ix.discriminators,
-        args_ident,
-        has_args,
-        mod_ident,
-        |name| resolve_ix_field(ix, name),
-    )
+    extract_ix_discriminator_key(ix)?;
+
+    let checks: Vec<TokenStream> = ix
+        .discriminators
+        .iter()
+        .filter_map(|discriminator| {
+            let discriminator = std::slice::from_ref(discriminator);
+
+            extract_discriminator_info(discriminator, args_ident, false, mod_ident, |name| {
+                resolve_ix_field(ix, name)
+            })
+        })
+        .map(|info| info.check)
+        .collect();
+
+    let start = args_start(omitted_instruction_tags(ix), &ix.discriminators);
+
+    Some(DiscriminatorInfo {
+        args_expr: has_args.then(|| args_expr(args_ident, mod_ident, start)),
+        check: quote! { #((#checks))&&* },
+    })
 }
 
 ///
@@ -287,13 +429,19 @@ pub(crate) fn extract_event_discriminator_info(
     envelope: Option<&crate::parse::CpiEventEnvelope>,
 ) -> Option<DiscriminatorInfo> {
     let Some(rebased) = rebased_event_discriminators(ev, envelope) else {
-        return extract_discriminator_info(
-            &ev.discriminators,
-            args_ident,
-            has_args,
-            mod_ident,
-            |name| resolve_event_field(ev, name),
-        );
+        let resolve = |name: &CamelCaseString| resolve_event_field(ev, name);
+        let fields = &unwrap_event_struct(&ev.data).fields;
+
+        // Only the first discriminator is matched, so only it is not in the struct.
+        let first = ev.discriminators.get(..1)?;
+        let start = args_start(omitted_tags(fields, first, resolve), first);
+
+        let info = extract_discriminator_info(first, args_ident, false, mod_ident, resolve)?;
+
+        return Some(DiscriminatorInfo {
+            args_expr: has_args.then(|| args_expr(args_ident, mod_ident, start)),
+            ..info
+        });
     };
 
     let (last, leading) = rebased.split_last()?;
@@ -356,6 +504,20 @@ pub(crate) struct DiscriminatorInfo {
     pub(crate) check: TokenStream,
 }
 
+/// Read the args from byte `start` of the data.
+fn args_expr(args_ident: &syn::Ident, mod_ident: &syn::Ident, start: usize) -> TokenStream {
+    let start = crate::utils::unsuffixed(start as u64);
+
+    quote! {
+        {
+            let mut slice: &[u8] = data.get(#start..).ok_or_else(|| ParseError::from("Missing args bytes"))?;
+
+            <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
+                .map_err(|e| ParseError::Other(e.into()))?
+        }
+    }
+}
+
 fn extract_discriminator_info(
     discriminators: &[DiscriminatorNode],
     args_ident: &syn::Ident,
@@ -369,18 +531,7 @@ fn extract_discriminator_info(
     if let DiscriminatorNode::Size(sn) = discriminator {
         let size = crate::utils::unsuffixed(sn.size);
 
-        let args_expr = if has_args {
-            Some(quote! {
-                {
-                    let mut slice: &[u8] = data;
-
-                    <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
-                        .map_err(|e| ParseError::Other(e.into()))?
-                }
-            })
-        } else {
-            None
-        };
+        let args_expr = has_args.then(|| args_expr(args_ident, mod_ident, 0));
 
         let check = quote! {
             data.len() == #size
@@ -394,16 +545,8 @@ fn extract_discriminator_info(
     let offset = crate::utils::unsuffixed(offset_at as u64);
     let end = crate::utils::unsuffixed((offset_at + discriminator_bytes.len()) as u64);
 
-    let args_expr = has_args.then(|| {
-        quote! {
-            {
-                let mut slice: &[u8] = data.get(#end..).ok_or_else(|| ParseError::from("Missing args bytes"))?;
-
-                <#mod_ident::#args_ident as ::borsh::BorshDeserialize>::deserialize_reader(&mut slice)
-                    .map_err(|e| ParseError::Other(e.into()))?
-            }
-        }
-    });
+    let args_expr =
+        has_args.then(|| args_expr(args_ident, mod_ident, offset_at + discriminator_bytes.len()));
 
     let check = quote! {
         if let Some(slice) = data.get(#offset..#end) {
@@ -414,6 +557,98 @@ fn extract_discriminator_info(
     };
 
     Some(DiscriminatorInfo { args_expr, check })
+}
+
+///
+/// Tell which accounts are present when absent ones are left out of the list (`omitted`) and an
+/// optional one comes before a required one. Only a count that fits one case is accepted.
+///
+/// Example output, for 2 required accounts around 1 optional account:
+///
+/// ```rust, ignore
+/// let expanded;
+/// let accounts = match accounts {
+///     [a0, a1] => {
+///         expanded = [*a0, Pubkey::new(PROGRAM_ID), *a1];
+///         &expanded[..]
+///     },
+///     _ if accounts.len() == 3 => accounts,
+///     _ => return Err(..),
+/// };
+/// ```
+///
+/// Declared remaining accounts can add to any count, so then even "all present" is refused.
+///
+fn present_accounts(
+    instruction: &codama_nodes::InstructionNode,
+    fixed_keys: &[Option<TokenStream>],
+) -> Option<TokenStream> {
+    let optional: Vec<bool> = instruction
+        .accounts
+        .iter()
+        .map(|account| account.is_optional.unwrap_or(false))
+        .collect();
+
+    let first_optional = optional.iter().position(|optional| *optional)?;
+
+    if instruction.optional_account_strategy != Some(OptionalAccountStrategy::Omitted)
+        || optional[first_optional..].iter().all(|optional| *optional)
+    {
+        return None;
+    }
+
+    let required: Vec<_> = (0..optional.len())
+        .filter(|index| !optional[*index])
+        .map(|index| format_ident!("a{index}"))
+        .collect();
+
+    // A program id in an optional slot reads as an absent account.
+    let slots = optional.iter().enumerate().map(|(index, optional)| {
+        let required = format_ident!("a{index}");
+
+        if *optional {
+            quote! { ::shipstern_core::Pubkey::new(PROGRAM_ID) }
+        } else {
+            quote! { *#required }
+        }
+    });
+
+    let all_present = instruction.remaining_accounts.is_empty().then(|| {
+        let count = crate::utils::unsuffixed(optional.len() as u64);
+
+        quote! { _ if accounts.len() == #count => accounts, }
+    });
+
+    // Another key in a fixed slot: an optional account is present and the fixed one is left off.
+    let fixed = fixed_keys.iter().enumerate().filter_map(|(index, key)| {
+        let account = format_ident!("a{index}");
+        let key = key.as_ref()?;
+
+        Some(quote! { *#account == ::shipstern_core::Pubkey::new(#key) })
+    });
+
+    let at_fixed_keys = fixed_keys
+        .iter()
+        .any(Option::is_some)
+        .then(|| quote! { if #(#fixed)&&* });
+
+    let message = format!(
+        "Instruction `{}` leaves out absent optional accounts, and {{}} accounts do not tell \
+         which are present",
+        *instruction.name
+    );
+
+    Some(quote! {
+        let expanded;
+        let accounts = match accounts {
+            [#(#required),*] #at_fixed_keys => {
+                expanded = [#(#slots),*];
+                &expanded[..]
+            },
+            #all_present
+            _ => return Err(ParseError::from(format!(#message, accounts.len()))),
+        };
+    })
 }
 
 ///
@@ -565,6 +800,8 @@ fn single_instruction_helper_fn(
             }
         });
 
+    let present_accounts = present_accounts(instruction, &fixed_keys);
+
     let has_explicit_remaining = instruction
         .accounts
         .iter()
@@ -596,6 +833,7 @@ fn single_instruction_helper_fn(
             accounts: &[::shipstern_core::Pubkey],
             data: &[u8],
         ) -> ParseResult<#wrapper_ident> {
+            #present_accounts
             #shifted_guard
 
             Ok(#wrapper_ident {
@@ -648,7 +886,7 @@ fn single_instruction_match_arm(
 }
 
 ///
-/// Generate a match arm for a group of instructions sharing the same discriminator.
+/// Generate a match arm for a group of instructions sharing the same discriminators.
 ///
 /// Disambiguates by account count: instructions with unique account counts are resolved
 /// automatically (highest count first). Instructions sharing both discriminator and account
@@ -723,10 +961,11 @@ pub(crate) fn collision_group_match_arm(
     }
 
     // Only reached below the group's lowest account count.
+    // An arm with fewer tags can follow, and would parse this data as itself.
     let fallback = if !ambiguous.is_empty() {
         ambiguous_error(&ambiguous)
     } else {
-        quote! {}
+        quote! { return Err(not_found()); }
     };
 
     quote! {
@@ -827,12 +1066,12 @@ pub fn instruction_parser(
         }
     };
 
-    // 2. Group instructions by discriminator for collision detection,
+    // 2. Group instructions by their discriminators for collision detection,
     //    then generate match arms per group.
-    let mut groups: Vec<(DiscriminatorKey, Vec<&codama_nodes::InstructionNode>)> = Vec::new();
+    let mut groups: Vec<(BTreeSet<Tag>, Vec<&codama_nodes::InstructionNode>)> = Vec::new();
 
     for ix in instructions {
-        if let Some(key) = extract_ix_discriminator_key(ix) {
+        if let Some(key) = instruction_tags(ix) {
             if let Some(group) = groups.iter_mut().find(|(k, _)| k == &key) {
                 group.1.push(ix);
             } else {
@@ -840,6 +1079,9 @@ pub fn instruction_parser(
             }
         }
     }
+
+    // `[26]` also matches the data of `[26, 1]`, so the instruction with more tags goes first.
+    groups.sort_by_key(|(tags, _)| std::cmp::Reverse(tags.len()));
 
     let match_arms: Vec<TokenStream> = groups
         .iter()
@@ -1019,7 +1261,7 @@ pub fn instruction_parser(
         ///
         /// Default instruction resolution using discriminator matching.
         ///
-        /// Tries each instruction's discriminator in order and delegates to
+        /// Tries each instruction's discriminators, most specific first, and delegates to
         /// the corresponding `parse_*()` helper function.
         ///
         /// Call this from a custom [`InstructionResolver`] to handle
@@ -1030,11 +1272,15 @@ pub fn instruction_parser(
             data: &[u8],
             path: &::shipstern_core::instruction::Path,
         ) -> ParseResult<#wrapper_ident> {
+            let not_found = || {
+                ParseError::DiscriminatorNotFound(format!(
+                    "instruction discriminator not found at path {path:?}"
+                ))
+            };
+
             #(#match_arms)*
 
-            Err(ParseError::DiscriminatorNotFound(format!(
-                "instruction discriminator not found at path {path:?}"
-            )))
+            Err(not_found())
         }
 
         ///

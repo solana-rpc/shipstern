@@ -1,30 +1,27 @@
 //!
-//! Instructions keep keying on their first discriminator only, even with a
-//! `0xfe` event envelope in the same program, so the event-side chain logic
-//! can't leak into the instruction path.
+//! An instruction matches on all of its discriminators, at the offsets the IDL
+//! gives, also with a `0xfe` event envelope in the same program.
 //!
 
 use std::sync::Arc;
 
 use shipstern_core::{
     instruction::{InstructionShared, InstructionUpdate, Path},
-    Parser, Pubkey,
+    ParseError, Parser, Pubkey,
 };
 use shipstern_proc_macro::include_shipstern_parser;
 
 include_shipstern_parser!("../idls/multi_discriminator_instruction.json");
 
-/// Byte 3 of the little-endian encoding is `0x00`, so offset 4 of the
-/// instruction data is not `0xbb`, the second declared discriminator.
-const AMOUNT_IN: u64 = 4_242;
+/// Byte 3 of the little-endian encoding is at offset 4 of the instruction data,
+/// so it is `0xbb`, the second declared discriminator.
+const AMOUNT_IN: u64 = 0xbb00_1092;
 
 fn program_id() -> Pubkey { Pubkey::new(multi_disc_instruction::PROGRAM_ID) }
 
-fn instruction_update(inner: Vec<InstructionUpdate>) -> InstructionUpdate {
+fn instruction_update(amount: u64, inner: Vec<InstructionUpdate>) -> InstructionUpdate {
     let mut data = vec![0xaa];
-    data.extend_from_slice(&AMOUNT_IN.to_le_bytes());
-
-    debug_assert_ne!(data[4], 0xbb, "fixture must not accidentally satisfy bb@4");
+    data.extend_from_slice(&amount.to_le_bytes());
 
     InstructionUpdate {
         program: program_id(),
@@ -37,20 +34,14 @@ fn instruction_update(inner: Vec<InstructionUpdate>) -> InstructionUpdate {
     }
 }
 
-///
-/// Only the first discriminator gates the instruction.
-///
-/// The IDL declares `aa`@0 and `bb`@4, but the payload puts `0x00` at offset 4.
-/// The instruction must still parse: were the event-side `&&` chain applied to
-/// instructions, this would be filtered instead.
-///
+/// The IDL declares `aa`@0 and `bb`@4; data with only the first is another instruction.
 #[tokio::test]
-async fn instruction_keys_on_first_discriminator_only() {
+async fn instruction_keys_on_every_discriminator() {
     let parser = multi_disc_instruction::InstructionParser;
     let output = parser
-        .parse(&instruction_update(vec![]))
+        .parse(&instruction_update(AMOUNT_IN, vec![]))
         .await
-        .expect("instruction should parse on its first discriminator");
+        .expect("both discriminators match");
 
     let instruction = output.instruction.expect("an instruction was parsed");
 
@@ -58,6 +49,13 @@ async fn instruction_keys_on_first_discriminator_only() {
         instruction.instruction;
 
     assert_eq!(args.amount_in, AMOUNT_IN);
+
+    let first_only = parser.parse(&instruction_update(4_242, vec![])).await;
+
+    assert!(matches!(
+        first_only,
+        Err(ParseError::DiscriminatorNotFound(_))
+    ));
 }
 
 /// The envelope is live in the same program, so both paths are exercised.
@@ -80,7 +78,7 @@ async fn enveloped_event_still_parses_alongside() {
 
     let parser = multi_disc_instruction::InstructionParser;
     let output = parser
-        .parse(&instruction_update(vec![inner]))
+        .parse(&instruction_update(AMOUNT_IN, vec![inner]))
         .await
         .expect("should parse");
 

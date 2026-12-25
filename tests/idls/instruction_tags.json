@@ -1,0 +1,579 @@
+{
+  "kind": "rootNode",
+  "standard": "codama",
+  "version": "1.6.0",
+  "program": {
+    "kind": "programNode",
+    "name": "instructionTags",
+    "publicKey": "11111111111111111111111111111111",
+    "version": "0.1.0",
+    "accounts": [],
+    "instructions": [
+      {
+        "kind": "instructionNode",
+        "name": "short",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 26 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "long",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 26 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 1 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 1 },
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "pairOfTwo",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          { "kind": "instructionAccountNode", "name": "b", "isWritable": false, "isSigner": false }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 26 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 2 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 1 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "pairOfFour",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          { "kind": "instructionAccountNode", "name": "b", "isWritable": false, "isSigner": false },
+          { "kind": "instructionAccountNode", "name": "c", "isWritable": false, "isSigner": false },
+          { "kind": "instructionAccountNode", "name": "d", "isWritable": false, "isSigner": false }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 26 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 2 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 1 },
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "anyKind",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 30 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "keptKind",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 30 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "kind",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 4 }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "kind", "offset": 1 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "gap",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 40 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "version",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 1 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 7 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 2 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "wide",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 513 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "sizeDiscriminatorNode", "size": 4 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "wideLonger",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 513 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "extra",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "sizeDiscriminatorNode", "size": 6 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "confidentialWithdraw",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "token",
+            "isWritable": false,
+            "isSigner": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "mint",
+            "isWritable": false,
+            "isSigner": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "instructionsSysvar",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "equalityRecord",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rangeRecord",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "authority",
+            "isWritable": false,
+            "isSigner": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 27 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 6 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "remainingAccounts": [
+          {
+            "kind": "instructionRemainingAccountsNode",
+            "isOptional": true,
+            "isSigner": true,
+            "value": { "kind": "argumentValueNode", "name": "multiSigners" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 1 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "confidentialTransfer",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "sourceToken",
+            "isWritable": false,
+            "isSigner": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "mint",
+            "isWritable": false,
+            "isSigner": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "destinationToken",
+            "isWritable": false,
+            "isSigner": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "instructionsSysvar",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "equalityRecord",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "ciphertextValidityRecord",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rangeRecord",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "authority",
+            "isWritable": false,
+            "isSigner": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 27 },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "subTag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 7 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "remainingAccounts": [
+          {
+            "kind": "instructionRemainingAccountsNode",
+            "isOptional": true,
+            "isSigner": true,
+            "value": { "kind": "argumentValueNode", "name": "multiSigners" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 },
+          { "kind": "fieldDiscriminatorNode", "name": "subTag", "offset": 1 }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "oneOptional",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          {
+            "kind": "instructionAccountNode",
+            "name": "b",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          { "kind": "instructionAccountNode", "name": "c", "isWritable": false, "isSigner": false }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 60 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "lastOptional",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          {
+            "kind": "instructionAccountNode",
+            "name": "b",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "c",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 62 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "fixedAfterOptional",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          {
+            "kind": "instructionAccountNode",
+            "name": "b",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "clock",
+            "isWritable": false,
+            "isSigner": false,
+            "defaultValue": {
+              "kind": "publicKeyValueNode",
+              "publicKey": "SysvarC1ock11111111111111111111111111111111"
+            }
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 63 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "sizeFirst",
+        "accounts": [],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": { "kind": "numberTypeNode", "format": "u16", "endian": "le" }
+          }
+        ],
+        "discriminators": [
+          { "kind": "sizeDiscriminatorNode", "size": 3 },
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+              "value": { "kind": "numberValueNode", "number": 64 }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "twoOptional",
+        "optionalAccountStrategy": "omitted",
+        "accounts": [
+          { "kind": "instructionAccountNode", "name": "a", "isWritable": false, "isSigner": false },
+          {
+            "kind": "instructionAccountNode",
+            "name": "b",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "c",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": true
+          },
+          { "kind": "instructionAccountNode", "name": "d", "isWritable": false, "isSigner": false }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" },
+            "defaultValue": { "kind": "numberValueNode", "number": 61 },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 0 }]
+      }
+    ],
+    "definedTypes": [],
+    "pdas": [],
+    "errors": []
+  },
+  "additionalPrograms": []
+}
