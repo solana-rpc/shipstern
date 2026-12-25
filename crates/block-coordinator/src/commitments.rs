@@ -103,10 +103,12 @@ impl Commitments {
 
     /// How many banks above `frontier` the ledger tracks, and the oldest one's slot. A stream
     /// that commits or describes banks that never flush must still reach the pending-bank limit.
-    /// An invalidated or losing bank is resolved, so it does not count.
+    /// An invalidated or losing bank is resolved, so it does not count. Neither does a commitment
+    /// to a slot below every block the stream has shown so far.
     pub fn unflushed(
         &self,
         frontier: Option<Slot>,
+        before_stream: impl Fn(Slot) -> bool,
         is_invalidated: impl Fn(BankKey) -> bool,
     ) -> (usize, Option<Slot>) {
         let from = BankKey::first(frontier.map_or(0, |last| last.saturating_add(1)));
@@ -122,7 +124,12 @@ impl Commitments {
                         .range(BankKey::slot_range(key.slot))
                         .all(|(&committed, _)| committed == key)
             })
-            .chain(self.levels.range(from..).map(|(&key, _)| key))
+            .chain(
+                self.levels
+                    .range(from..)
+                    .map(|(&key, _)| key)
+                    .filter(|key| !before_stream(key.slot)),
+            )
             .collect();
         keys.sort_unstable();
         keys.dedup();
@@ -731,6 +738,6 @@ mod tests {
             .note_identity(&meta(BankKey::new(5, 0), PARENT))
             .unwrap();
 
-        assert_eq!(ledger.unflushed(None, |_| true), (0, None));
+        assert_eq!(ledger.unflushed(None, |_| false, |_| true), (0, None));
     }
 }
