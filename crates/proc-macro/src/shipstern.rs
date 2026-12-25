@@ -1,8 +1,8 @@
 use proc_macro2::{Span, TokenStream};
 use quote::quote;
 use syn::{
-    spanned::Spanned, Attribute, Fields, GenericArgument, ItemEnum, ItemStruct, Meta,
-    PathArguments, PathSegment, Type,
+    spanned::Spanned, Attribute, Expr, ExprLit, Fields, GenericArgument, ItemEnum, ItemStruct, Lit,
+    Meta, MetaNameValue, PathArguments, PathSegment, Type,
 };
 
 enum Mode {
@@ -200,7 +200,9 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 ///
 /// Expands an enum annotated with `#[shipstern(oneof)]` into a `prost::Oneof`.
 ///
-/// Each variant must be a single-field tuple variant. Tags are auto-assigned starting at 1.
+/// Each variant must be a single-field tuple variant. A variant's tag is its position, starting
+/// at 1, unless `#[hint(tag = N)]` sets it. The tags must equal the `tags` list on the parent
+/// field. The macro does not check this.
 ///
 /// Input:
 /// ```rust, ignore
@@ -208,6 +210,7 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 /// enum Instruction {
 ///     Transfer(Transfer),
 ///     Approve(Approve),
+///     #[hint(tag = 7)]
 ///     SetAmount(u64),
 /// }
 /// ```
@@ -220,7 +223,7 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 ///     Transfer(Transfer),
 ///     #[prost(message, tag = 2)]
 ///     Approve(Approve),
-///     #[prost(uint64, tag = 3)]
+///     #[prost(uint64, tag = 7)]
 ///     SetAmount(u64),
 /// }
 /// ```
@@ -236,7 +239,13 @@ fn expand_message(item: &mut ItemStruct) -> syn::Result<TokenStream> {
 /// ```
 ///
 fn expand_oneof(item: &mut ItemEnum) -> syn::Result<TokenStream> {
-    for (tag, variant) in (1_u32..).zip(&mut item.variants) {
+    for (position, variant) in (1_u32..).zip(&mut item.variants) {
+        // Always consume #[hint(...)] to prevent unknown-attribute errors
+        let tag = match take_proto_attr(&mut variant.attrs)? {
+            Some(hint) => parse_tag_hint(hint)?,
+            None => position,
+        };
+
         let Fields::Unnamed(ref unnamed) = variant.fields else {
             return Err(syn::Error::new_spanned(
                 variant,
@@ -572,6 +581,26 @@ fn take_proto_attr(attrs: &mut Vec<Attribute>) -> syn::Result<Option<TokenStream
             "expected #[hint(...)] with arguments",
         )),
     }
+}
+
+/// Read `N` from the `tag = N` tokens of a oneof variant's hint.
+fn parse_tag_hint(tokens: TokenStream) -> syn::Result<u32> {
+    let hint: MetaNameValue = syn::parse2(tokens)?;
+
+    if hint.path.is_ident("tag")
+        && let Expr::Lit(ExprLit {
+            lit: Lit::Int(tag), ..
+        }) = &hint.value
+        // The protobuf range. prost checks it only when a debug build encodes.
+        && let Ok(tag @ 1..=536_870_911) = tag.base10_parse()
+    {
+        return Ok(tag);
+    }
+
+    Err(syn::Error::new_spanned(
+        hint,
+        "expected #[hint(tag = N)] on a oneof variant, with N from 1 to 536870911",
+    ))
 }
 
 fn parse_attr(tokens: TokenStream) -> Attribute { syn::parse_quote!(#tokens) }
