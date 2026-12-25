@@ -4,6 +4,8 @@ use shipstern_mock::{account_fixture, tx_fixture};
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::{check_protobuf_format, p};
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/spl_governance.json");
 
 #[test]
@@ -297,4 +299,9 @@ fn exposes_numeric_account_discriminators() {
         [14_u8].as_slice()
     );
     assert_eq!(spl_governance::ProposalV2::DISCRIMINATOR_OFFSET, 0);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(spl_governance::SplGovernanceAccount);
 }

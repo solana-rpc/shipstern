@@ -40,7 +40,7 @@ shipstern-bpf-loader-parser = { workspace = true, features = ["proto"] }
 serde = { workspace = true, optional = true }
 
 [dev-dependencies]
-shipstern-proc-macro = { workspace = true, features = ["proto"] }
+shipstern-proc-macro = { workspace = true, features = ["proto", "layout-parity"] }
 shipstern-mock = { workspace = true }
 shipstern-test-utils = { path = "../common" }
 

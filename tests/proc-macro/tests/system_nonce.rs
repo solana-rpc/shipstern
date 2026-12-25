@@ -2,6 +2,8 @@
 
 use shipstern_proc_macro::include_shipstern_parser;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/system_nonce.json");
 
 /// An initialized nonce account, as `solana-nonce` serializes it with bincode.
@@ -34,4 +36,9 @@ fn nonce_account_enum_tags_use_the_codama_size() {
     assert_eq!(nonce.blockhash.0, [0xbb; 32]);
     assert_eq!(nonce.lamports_per_signature, 5000);
     assert_eq!(borsh::to_vec(&nonce).expect("encodes"), data);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(system::SystemAccount);
 }

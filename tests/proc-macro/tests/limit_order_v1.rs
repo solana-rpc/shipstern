@@ -2,6 +2,8 @@ use shipstern_core::Pubkey;
 use shipstern_proc_macro::include_shipstern_parser;
 use shipstern_test_utils::p;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/limit_order_v1.json");
 
 /// A list short only by its optional account needs no fill, so a fixed-address
@@ -50,4 +52,9 @@ fn list_missing_an_optional_before_the_fill_is_not_filled() {
         .expect_err("a list without referral must not be filled");
 
     assert_eq!(err.to_string(), "Account does not exist at index 10");
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(limit_order::LimitOrderAccount);
 }

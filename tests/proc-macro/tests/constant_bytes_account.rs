@@ -1,5 +1,7 @@
 use shipstern_proc_macro::include_shipstern_parser;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/constant_bytes_account.json");
 
 #[test]
@@ -130,4 +132,9 @@ fn account_wrapper_round_trips_through_json() {
         serde_json::from_str(&json).expect("deserialize");
 
     assert_eq!(back, parsed);
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(constant_bytes_account::ConstantBytesAccountAccount);
 }

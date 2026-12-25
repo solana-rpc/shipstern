@@ -55,29 +55,13 @@ pub fn rust_types_from_ir(schema_ir: &crate::intermediate_representation::Schema
         .map(|t| t.name.as_str())
         .collect();
 
-    // Skip DefinedTypes named like an account (e.g. `MarginAccount`); the account
-    // version is authoritative and both would be duplicate structs.
-    let account_type_names: HashSet<&str> = schema_ir
-        .types
-        .iter()
-        .filter(|t| matches!(t.kind, TypeKindIr::Account { .. }))
-        .map(|t| t.name.as_str())
-        .collect();
+    let account_type_names = account_names(schema_ir);
 
     // Render non-instruction, non-event types at top level (exclude oneof parents, rendered separately).
     // Use kind-based filtering (not name-based) so that defined types whose names
     // collide with instruction/event wrapper types are still rendered at the top level.
     for t in &schema_ir.types {
-        if oneof_parents.contains(t.name.as_str()) {
-            continue;
-        }
-
-        if t.kind == TypeKindIr::Instruction || t.kind == TypeKindIr::Event {
-            continue;
-        }
-
-        // Skip DefinedTypes shadowed by an Account of the same name.
-        if t.kind == TypeKindIr::DefinedType && account_type_names.contains(t.name.as_str()) {
+        if oneof_parents.contains(t.name.as_str()) || !is_top_level_struct(t, &account_type_names) {
             continue;
         }
 
@@ -349,23 +333,51 @@ fn render_dispatch(
     }
 }
 
-/// The Rust integer that holds an enum's variant index on the wire.
-fn enum_tag_type(tag: &EnumTagIr, enum_name: &str, variant_count: usize) -> proc_macro2::Ident {
+/// Names of the account types. An account hides a defined type of the same
+/// name (e.g. `MarginAccount`), because both would render the same struct.
+pub(super) fn account_names(
+    schema_ir: &crate::intermediate_representation::SchemaIr,
+) -> HashSet<&str> {
+    schema_ir
+        .types
+        .iter()
+        .filter(|t| matches!(t.kind, TypeKindIr::Account { .. }))
+        .map(|t| t.name.as_str())
+        .collect()
+}
+
+/// Whether `t` renders as a top-level struct, unless it is a oneof parent.
+/// Instructions and events render inside their own modules.
+pub(super) fn is_top_level_struct(t: &TypeIr, account_names: &HashSet<&str>) -> bool {
+    if matches!(t.kind, TypeKindIr::Instruction | TypeKindIr::Event) {
+        return false;
+    }
+
+    !(t.kind == TypeKindIr::DefinedType && account_names.contains(t.name.as_str()))
+}
+
+/// The Rust integer that holds an enum's variant index on the wire, and its
+/// width in bytes.
+pub(super) fn enum_tag_type(
+    tag: &EnumTagIr,
+    enum_name: &str,
+    variant_count: usize,
+) -> (proc_macro2::Ident, usize) {
     use codama_nodes::NumberFormat as NF;
 
-    let int_type = match tag.format {
-        NF::U8 => "u8",
-        NF::U16 => "u16",
-        NF::U32 => "u32",
-        NF::U64 => "u64",
-        NF::U128 => "u128",
-        NF::I8 => "i8",
-        NF::I16 => "i16",
-        NF::I32 => "i32",
-        NF::I64 => "i64",
-        NF::I128 => "i128",
+    let (int_type, width) = match tag.format {
+        NF::U8 => ("u8", 1),
+        NF::U16 => ("u16", 2),
+        NF::U32 => ("u32", 4),
+        NF::U64 => ("u64", 8),
+        NF::U128 => ("u128", 16),
+        NF::I8 => ("i8", 1),
+        NF::I16 => ("i16", 2),
+        NF::I32 => ("i32", 4),
+        NF::I64 => ("i64", 8),
+        NF::I128 => ("i128", 16),
         // shortU16 writes a value below 128 as one byte, the same as u8.
-        NF::ShortU16 if variant_count <= 128 => "u8",
+        NF::ShortU16 if variant_count <= 128 => ("u8", 1),
         NF::ShortU16 => panic!(
             "enum `{enum_name}`: a shortU16 tag with {variant_count} variants (over 128) is not \
              supported"
@@ -373,13 +385,13 @@ fn enum_tag_type(tag: &EnumTagIr, enum_name: &str, variant_count: usize) -> proc
         other => panic!("enum `{enum_name}`: tag format {other:?} is not supported"),
     };
 
-    format_ident!("{int_type}")
+    (format_ident!("{int_type}"), width)
 }
 
 /// Render user-defined enum oneofs: keeps the module wrapper pattern.
 fn render_enum_oneof(oneof_ir: &OneofIr, tag: &EnumTagIr) -> TokenStream {
     let parent_ident = format_ident!("{}", oneof_ir.parent_message);
-    let tag_type = enum_tag_type(tag, &oneof_ir.parent_message, oneof_ir.variants.len());
+    let (tag_type, _) = enum_tag_type(tag, &oneof_ir.parent_message, oneof_ir.variants.len());
 
     // Borsh writes integers little-endian.
     let (write_tag, read_tag) = if tag.endian == codama_nodes::Endianness::Be {

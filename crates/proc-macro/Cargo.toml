@@ -30,6 +30,7 @@ base64 = { workspace = true }
 [features]
 proto = []
 program-events = []
+layout-parity = []
 
 [dev-dependencies]
 prettyplease = { workspace = true }

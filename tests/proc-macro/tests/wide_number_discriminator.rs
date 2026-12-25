@@ -1,6 +1,8 @@
 use shipstern_core::Pubkey;
 use shipstern_proc_macro::include_shipstern_parser;
 
+mod layout_parity;
+
 include_shipstern_parser!("../idls/wide_number_discriminator.json");
 
 use wide_number_discriminator::instruction::Instruction;
@@ -56,4 +58,9 @@ fn number_discriminators_use_their_declared_width() {
     other.extend_from_slice(&7_u64.to_le_bytes());
 
     assert!(wide_number_discriminator::WideNumberDiscriminatorAccount::try_unpack(&other).is_err());
+}
+
+#[test]
+fn fixed_layout_matches_borsh() {
+    layout_parity::check_layout_parity!(wide_number_discriminator::WideNumberDiscriminatorAccount);
 }
