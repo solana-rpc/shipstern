@@ -553,7 +553,10 @@ pub fn render_field(f: &FieldIr, local_names: Option<&HashSet<&str>>) -> TokenSt
 
     // Custom borsh attrs for fields whose on-chain encoding differs from the Rust type.
     // Public Rust types and protobuf fields stay independent of these wire codecs.
-    let borsh_attr = if matches!(
+    let list = super::list_count::attrs(f, path_prefix);
+    let borsh_attr = if !list.is_empty() {
+        list
+    } else if matches!(
         f.field_type,
         FieldTypeIr::Scalar(
             ScalarIr::SizePrefixedBytes { .. } | ScalarIr::SizePrefixedString { .. }
@@ -621,12 +624,12 @@ pub fn render_field(f: &FieldIr, local_names: Option<&HashSet<&str>>) -> TokenSt
 
             quote! { #borsh_attr pub #name: ::core::option::Option<#rust_type> }
         },
-        (LabelIr::Repeated | LabelIr::FixedArray(_), FieldTypeIr::Message(msg)) => {
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), FieldTypeIr::Message(msg)) => {
             let ty = resolve_msg(msg);
 
             quote! { #borsh_attr pub #name: Vec<#ty> }
         },
-        (LabelIr::Repeated | LabelIr::FixedArray(_), field_type) => {
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), field_type) => {
             let rust_type = map_ir_type_to_native(field_type, in_module);
 
             quote! { #borsh_attr pub #name: Vec<#rust_type> }
@@ -829,7 +832,7 @@ fn fixed_bytes_borsh_attrs(
                 serialize_with = #serialize_opt_path
             )]
         },
-        LabelIr::Repeated => quote! {
+        LabelIr::Repeated(_) => quote! {
             #[borsh(
                 deserialize_with = #deserialize_vec_path,
                 serialize_with = #serialize_vec_path
@@ -874,7 +877,7 @@ fn float_borsh_attrs(label: &LabelIr, field_type: &FieldTypeIr, path_prefix: &st
             format!("{path_prefix}borsh_deserialize_opt_{suffix}_permissive"),
             format!("{path_prefix}borsh_serialize_opt_{suffix}_permissive"),
         ),
-        LabelIr::Repeated => (
+        LabelIr::Repeated(_) => (
             format!("{path_prefix}borsh_deserialize_vec_{suffix}_permissive"),
             format!("{path_prefix}borsh_serialize_vec_{suffix}_permissive"),
         ),

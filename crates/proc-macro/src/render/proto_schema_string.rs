@@ -263,7 +263,7 @@ fn render_type(
         let label = match &field.label {
             LabelIr::Singular => "",
             LabelIr::Optional(_) => "optional ",
-            LabelIr::Repeated | LabelIr::FixedArray(_) => "repeated ",
+            LabelIr::Repeated(_) | LabelIr::FixedArray(_) => "repeated ",
         };
 
         let field_type = match &field.field_type {

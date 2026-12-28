@@ -1,7 +1,7 @@
 use codama_nodes::{DefinedTypeNode, NestedTypeNode, TypeNode};
 
 use crate::intermediate_representation::{
-    helpers::{build_fields_ir, materialize_type},
+    helpers::{assert_reads_to_end_last, build_fields_ir, materialize_type},
     EnumTagIr, FieldIr, OneofIr, OneofVariantIr, SchemaIr, TypeIr, TypeKindIr,
 };
 
@@ -137,6 +137,7 @@ fn build_defined_type_tuple(
     ir: &mut SchemaIr,
 ) {
     debug_assert_ne!(tuple_type_node.items.len(), 1);
+    assert_reads_to_end_last(name, tuple_type_node.items.iter(), ir);
 
     let mut fields = Vec::with_capacity(tuple_type_node.items.len());
 
@@ -303,6 +304,8 @@ fn build_tuple_payload_fields(
     items: &[codama_nodes::TypeNode],
     ir: &mut SchemaIr,
 ) -> Vec<FieldIr> {
+    assert_reads_to_end_last(parent_name, items.iter(), ir);
+
     let mut fields = Vec::with_capacity(items.len());
 
     for (j, item) in items.iter().enumerate() {
@@ -358,5 +361,38 @@ mod tests {
             &enum_idl(r#","discriminator":5"#),
             &mut SchemaIr::default(),
         );
+    }
+
+    /// Struct fields and nested tuples reject it in the same way.
+    #[test]
+    fn a_remainder_list_that_is_not_last_in_a_tuple_fails_the_build() {
+        use codama_nodes::{
+            ArrayTypeNode, EnumTupleVariantTypeNode, EnumTypeNode, NumberFormat::U8,
+            NumberTypeNode, TupleTypeNode,
+        };
+
+        let tuple = || {
+            TupleTypeNode::new(vec![
+                ArrayTypeNode::remainder(NumberTypeNode::le(U8)).into(),
+                NumberTypeNode::le(U8).into(),
+            ])
+        };
+        let variant = EnumTupleVariantTypeNode::new("a", tuple());
+
+        for ty in [
+            TypeNode::Tuple(tuple()),
+            TypeNode::Enum(EnumTypeNode::new(vec![variant.into()])),
+        ] {
+            let error = std::panic::catch_unwind(|| {
+                build_defined_types(
+                    &[DefinedTypeNode::new("data", ty)],
+                    &mut SchemaIr::default(),
+                );
+            })
+            .unwrap_err();
+            let message = *error.downcast::<String>().unwrap();
+
+            assert!(message.contains("reads to the end"), "{message}");
+        }
     }
 }

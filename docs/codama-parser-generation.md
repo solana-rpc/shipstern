@@ -105,6 +105,10 @@ changing it will not affect the generated parser.
 Ignored: `pdas` and `docs` are not read at all. `errors` is only normalised on load, where a
 string `"code": "6000"` is coerced to a number; it is never rendered into the parser.
 
+With `optionalAccountStrategy: omitted`, several optional accounts at the end of the list are
+filled in order. If a transaction skips one in the middle, the later accounts land in the
+wrong slots.
+
 ### Discriminators
 
 Instructions and accounts do not accept the same discriminator kinds.

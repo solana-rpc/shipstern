@@ -54,6 +54,7 @@ pub fn shipstern_parser(
 
     let schema_types = crate::render::rust_types_from_ir(&schema_ir);
     let size_prefixed_helpers = crate::render::size_prefixed_helpers(&schema_ir);
+    let list_count_helpers = crate::render::list_count_helpers(&schema_ir);
     let option_borsh_helpers = if schema_ir
         .types
         .iter()
@@ -176,6 +177,7 @@ pub fn shipstern_parser(
             #option_borsh_helpers
 
             #size_prefixed_helpers
+            #list_count_helpers
 
             /// Borsh: deserialize N fixed bytes into `Vec<u8>`.
             /// On-chain, fixed-size byte fields (pubkeys, u128, fixed arrays) have no
@@ -242,16 +244,25 @@ pub fn shipstern_parser(
                 }
             }
 
-            /// Borsh: read a u32 LE count, then that many items with `read_item`. The count reserves at
-            /// most 4 KiB, as in borsh's `Vec<T>`. Each item reads at least 1 byte (`counted_list_label`
-            /// checks it), so the input bounds both the memory and the loop.
+            /// Borsh: read a u32 LE count, then that many items with `read_item`.
             fn borsh_deserialize_counted<T, R: ::borsh::io::Read>(
                 reader: &mut R,
-                mut read_item: impl FnMut(&mut R) -> ::core::result::Result<T, ::borsh::io::Error>,
+                read_item: impl FnMut(&mut R) -> ::core::result::Result<T, ::borsh::io::Error>,
             ) -> ::core::result::Result<Vec<T>, ::borsh::io::Error> {
                 let len: u32 = ::borsh::BorshDeserialize::deserialize_reader(reader)?;
 
-                let capacity = (len as usize).min(4096 / ::core::mem::size_of::<T>().max(1));
+                borsh_deserialize_items(u64::from(len), reader, read_item)
+            }
+
+            /// Borsh: read `len` items with `read_item`. The untrusted `len` reserves at most 4 KiB, as
+            /// in borsh's `Vec<T>`. Each item reads at least 1 byte (`counted_list_label` checks it), so
+            /// the input bounds both the memory and the loop.
+            fn borsh_deserialize_items<T, R: ::borsh::io::Read>(
+                len: u64,
+                reader: &mut R,
+                mut read_item: impl FnMut(&mut R) -> ::core::result::Result<T, ::borsh::io::Error>,
+            ) -> ::core::result::Result<Vec<T>, ::borsh::io::Error> {
+                let capacity = len.min(4096 / ::core::mem::size_of::<T>().max(1) as u64) as usize;
                 let mut result = Vec::with_capacity(capacity);
 
                 for _ in 0..len {

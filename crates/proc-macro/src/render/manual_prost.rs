@@ -772,7 +772,7 @@ fn emit_prost_field_codegen(
         },
 
         // --- Repeated/FixedArray message ---
-        (LabelIr::Repeated | LabelIr::FixedArray(_), _) if is_message => {
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), _) if is_message => {
             encode_stmts.push(quote! {
                 for msg in &self.#fname {
                     ::prost::encoding::message::encode(#tag, msg, buf);
@@ -795,7 +795,7 @@ fn emit_prost_field_codegen(
         },
 
         // --- Repeated/FixedArray pubkey (Pubkey ↔ PublicKeyProtoWrapper conversion) ---
-        (LabelIr::Repeated | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
             if is_pubkey_scalar(s) =>
         {
             let pubkey_ty = map_ir_type_to_native(&f.field_type, in_module);
@@ -839,7 +839,7 @@ fn emit_prost_field_codegen(
         },
 
         // --- Repeated/FixedArray scalar (widened) ---
-        (LabelIr::Repeated | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
             if needs_widening(s) =>
         {
             let enc_mod = prost_encoding_mod(s);
@@ -880,7 +880,7 @@ fn emit_prost_field_codegen(
         },
 
         // --- Repeated/FixedArray scalar (bytes conversion: u128/i128) ---
-        (LabelIr::Repeated | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s))
             if needs_bytes_conversion(s) =>
         {
             let native_ty = bytes_native_type(s);
@@ -923,7 +923,7 @@ fn emit_prost_field_codegen(
         },
 
         // --- Repeated/FixedArray scalar (no widening) ---
-        (LabelIr::Repeated | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s)) => {
+        (LabelIr::Repeated(_) | LabelIr::FixedArray(_), FieldTypeIr::Scalar(s)) => {
             let enc_mod = prost_encoding_mod(s);
 
             // String and bytes use length-delimited, not packed varint.

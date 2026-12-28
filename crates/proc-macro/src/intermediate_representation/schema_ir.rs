@@ -104,11 +104,21 @@ impl OptionPrefixIr {
     }
 }
 
+/// The on-chain count of a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListCountIr {
+    /// A u32 LE prefix, which borsh's `Vec<T>` reads.
+    Borsh,
+    Prefixed(NumberFormat, codama_nodes::Endianness),
+    /// No count: the list takes the rest of the input.
+    Remainder,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LabelIr {
     Singular,
     Optional(OptionEncodingIr),
-    Repeated,
+    Repeated(ListCountIr),
     /// Fixed-count array (no length prefix on-chain). The value is the element count.
     /// Rendered as `Vec<T>` / `repeated` in proto for compatibility, but borsh
     /// reads/writes exactly N elements without a length prefix.
@@ -517,6 +527,64 @@ impl SchemaIr {
         children
             .into_iter()
             .any(|child| self.has_misread_width_inner(child, seen))
+    }
+
+    /// Whether a value of the type holds a list with no count, which takes the rest of the input.
+    pub fn reads_to_end(&self, type_node: &TypeNode) -> bool {
+        self.reads_to_end_inner(type_node, &mut HashSet::new())
+    }
+
+    fn reads_to_end_inner(&self, type_node: &TypeNode, seen: &mut HashSet<String>) -> bool {
+        use codama_nodes::{
+            CountNode, EnumVariantTypeNode as V, NestedTypeNodeTrait, TypeNode as T,
+        };
+
+        let is_remainder = |count: &CountNode| matches!(count, CountNode::Remainder(_));
+
+        match type_node {
+            T::Array(array) => {
+                is_remainder(&array.count) || self.reads_to_end_inner(&array.item, seen)
+            },
+            T::Set(set) => is_remainder(&set.count) || self.reads_to_end_inner(&set.item, seen),
+            T::Map(map) => {
+                is_remainder(&map.count)
+                    || self.reads_to_end_inner(&map.key, seen)
+                    || self.reads_to_end_inner(&map.value, seen)
+            },
+            T::Option(option) => self.reads_to_end_inner(&option.item, seen),
+            T::Struct(data) => data
+                .fields
+                .iter()
+                .any(|field| self.reads_to_end_inner(&field.r#type, seen)),
+            T::Tuple(tuple) => tuple
+                .items
+                .iter()
+                .any(|item| self.reads_to_end_inner(item, seen)),
+            T::Enum(enum_type) => enum_type.variants.iter().any(|variant| match variant {
+                V::Struct(v) => v
+                    .r#struct
+                    .get_nested_type_node()
+                    .fields
+                    .iter()
+                    .any(|field| self.reads_to_end_inner(&field.r#type, seen)),
+                V::Tuple(v) => v
+                    .tuple
+                    .get_nested_type_node()
+                    .items
+                    .iter()
+                    .any(|item| self.reads_to_end_inner(item, seen)),
+                V::Empty(_) => false,
+            }),
+            T::Link(link) => {
+                let name = crate::utils::to_pascal_case(&link.name);
+
+                self.defined_type_nodes
+                    .get(&name)
+                    .filter(|_| seen.insert(name))
+                    .is_some_and(|node| self.reads_to_end_inner(node, seen))
+            },
+            _ => false,
+        }
     }
 
     /// Insert a generated helper type, allocating a numeric suffix when its

@@ -1,8 +1,9 @@
 use codama_nodes::EventNode;
 
 use crate::intermediate_representation::{
-    helpers::{build_fields_ir, event_prefix_len},
-    FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, ScalarIr, SchemaIr, TypeIr, TypeKindIr,
+    helpers::{assert_no_bounded_remainder, build_fields_ir, event_prefix_len},
+    FieldIr, FieldTypeIr, LabelIr, ListCountIr, OneofIr, OneofVariantIr, ScalarIr, SchemaIr,
+    TypeIr, TypeKindIr,
 };
 
 ///
@@ -52,7 +53,7 @@ fn build_event_messages(
     let account_fields = vec![FieldIr {
         name: "remaining_accounts".to_string(),
         tag: 1,
-        label: LabelIr::Repeated,
+        label: LabelIr::Repeated(ListCountIr::Borsh),
         field_type: FieldTypeIr::Scalar(ScalarIr::PublicKey),
     }];
 
@@ -63,6 +64,7 @@ fn build_event_messages(
     });
 
     let struct_node = crate::intermediate_representation::helpers::unwrap_event_struct(&ev.data);
+    assert_no_bounded_remainder(&args_name, &ev.data, ir);
     let fields = &struct_node.fields;
 
     let prefix_len = event_prefix_len(fields, &ev.discriminators, envelope, ir);
