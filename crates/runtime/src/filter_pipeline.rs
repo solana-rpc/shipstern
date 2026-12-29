@@ -16,10 +16,14 @@ use crate::{
 
 /// A wrapper around a parser that allows for custom prefilters to be applied to the transaction.
 ///
-/// A plain transaction include replaces the parser's own include, so it narrows the parser. A
-/// cuckoo-only include keeps the program as a required key, because a server without cuckoo
-/// support ignores the cuckoo set. The vote and signature values always apply. An exclude set
-/// applies only in its own token mode. Other fields merge with [`Prefilter::merge`].
+/// A transaction include, plain or cuckoo, replaces the parser's own include, so it narrows the
+/// parser. The server then also sends the include keys' transactions from other programs. The vote
+/// and signature values always apply. An exclude set applies only in its own token mode. Other
+/// fields merge with [`Prefilter::merge`].
+///
+/// A server that ignores the cuckoo set sends every transaction for a cuckoo-only include. If
+/// another bundled parser has a plain include, it sends only those matches, so this parser misses
+/// transactions.
 ///
 /// All instruction parsers of a runtime share one server filter. So a required key here also
 /// narrows the other parsers. Their keys can bring transactions that this filter rejects, so a
@@ -41,14 +45,11 @@ impl<P: Parser, H> GetPrefilter for FilterPipeline<P, H> {
         if let Some(own) = prefilter.transaction.as_mut()
             && let Some(user_tx) = self.additional_filters.transaction.as_ref()
         {
-            if !user_tx.accounts_include.is_empty() {
+            if !user_tx.accounts_include.is_empty() || !user_tx.cuckoo_accounts_include.is_empty() {
                 // A union with the program key would match every transaction of the program again.
+                // A required program key would narrow the other parsers of a bundle.
                 own.accounts_include.clear();
                 own.cuckoo_accounts_include = CuckooAccounts::default();
-            } else if !user_tx.cuckoo_accounts_include.is_empty() {
-                // A server without cuckoo support ignores the user set, so the program stays required.
-                let program = std::mem::take(&mut own.accounts_include);
-                own.accounts_required.extend(program);
             }
 
             own_narrowing = Some((
@@ -332,7 +333,10 @@ mod tests {
             Prefilter::builder().transaction_cuckoo_accounts_include([USER]),
         );
         assert!(cuckoo_only.accounts_include.is_empty());
-        assert_eq!(cuckoo_only.accounts_required, keys(&[PROGRAM]));
+        assert!(cuckoo_only.accounts_required.is_empty());
+        assert!(cuckoo_only
+            .cuckoo_accounts_include
+            .contains(&Pubkey::new(USER)));
 
         let required_only = sent(false, Prefilter::builder().transaction_accounts([USER]));
         assert_eq!(required_only.accounts_include, keys(&[PROGRAM]));
@@ -343,6 +347,15 @@ mod tests {
             Prefilter::builder().transaction_accounts_include([USER]),
         );
         assert!(own_cuckoo.cuckoo_accounts_include.is_empty());
+
+        let both_cuckoo = sent(
+            true,
+            Prefilter::builder().transaction_cuckoo_accounts_include([USER]),
+        );
+        assert_eq!(
+            both_cuckoo.cuckoo_accounts_include,
+            cuckoo_only.cuckoo_accounts_include
+        );
 
         let narrowing = sent(
             false,
