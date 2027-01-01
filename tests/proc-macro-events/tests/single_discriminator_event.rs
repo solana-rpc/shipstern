@@ -92,6 +92,33 @@ fn log_path_matches_at_offset_zero() {
     assert_eq!(args.amount, AMOUNT);
 }
 
+///
+/// The base64 parts of one `Program data:` line join into one payload.
+///
+#[test]
+fn log_path_joins_the_base64_parts_of_one_line() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let program = program_id().to_string();
+    let logs = vec![
+        format!("Program {program} invoke [1]"),
+        format!(
+            "Program data: {} {}",
+            STANDARD.encode(EVENT_DISCRIMINATOR),
+            STANDARD.encode(AMOUNT.to_le_bytes()),
+        ),
+        format!("Program {program} success"),
+    ];
+
+    let events = plain_envelope::resolve_events_from_logs(&logs);
+
+    assert_eq!(events.len(), 1);
+
+    let plain_envelope::event::Event::EpsilonEvent { args, .. } = &events[0].event;
+
+    assert_eq!(args.amount, AMOUNT);
+}
+
 /// The runtime merges instruction parsers into one server filter, so the program goes in `include`.
 #[test]
 fn instruction_parser_selects_its_program_with_include() {

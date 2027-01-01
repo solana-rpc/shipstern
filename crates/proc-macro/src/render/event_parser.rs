@@ -95,10 +95,18 @@ pub fn event_parser(
             let mut events = Vec::new();
 
             for encoded in ::shipstern_core::log_messages::program_data(logs, PROGRAM_ID_BASE58) {
-                let Some(decoded) = shipstern_parser::base64::Engine::decode(
-                    &shipstern_parser::base64::engine::general_purpose::STANDARD,
-                    encoded.trim(),
-                ).ok() else {
+                // Agave writes each slice of one `sol_log_data` call as its own base64 part.
+                let Ok(decoded) = encoded
+                    .split_whitespace()
+                    .try_fold(Vec::new(), |mut bytes, part| {
+                        shipstern_parser::base64::Engine::decode_vec(
+                            &shipstern_parser::base64::engine::general_purpose::STANDARD,
+                            part,
+                            &mut bytes,
+                        )
+                        .map(|()| bytes)
+                    })
+                else {
                     continue;
                 };
 
