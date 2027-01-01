@@ -162,8 +162,7 @@ pub fn build_fields_ir(
 }
 
 ///
-/// How many leading fields the parser strips with the first discriminator, the only one it
-/// matches.
+/// How many leading fields the parser strips with the first discriminator.
 ///
 /// An omitted field discriminator strips up to its field. If it is kept, or a field before it is,
 /// the struct holds them all. A constant strips its own bytes, so its carrier is the leading

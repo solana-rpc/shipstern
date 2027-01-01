@@ -233,6 +233,33 @@
             }
           }
         ]
+      },
+      {
+        "kind": "eventNode",
+        "name": "keyAfterBump",
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "bump",
+              "type": { "kind": "numberTypeNode", "format": "u8", "endian": "le" }
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "tag",
+              "type": { "kind": "fixedSizeTypeNode", "size": 8, "type": { "kind": "bytesTypeNode" } },
+              "defaultValue": { "kind": "bytesValueNode", "data": "0102030405060708", "encoding": "base16" },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "amount",
+              "type": { "kind": "numberTypeNode", "format": "u64", "endian": "le" }
+            }
+          ]
+        },
+        "discriminators": [{ "kind": "fieldDiscriminatorNode", "name": "tag", "offset": 1 }]
       }
     ],
     "errors": []

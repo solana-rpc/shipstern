@@ -78,3 +78,15 @@ fn a_nested_event_reads_its_omitted_version() {
         (1, 5, 0xee)
     );
 }
+
+/// The kept `bump` is before the omitted discriminator, so the args start at `bump`.
+#[test]
+fn a_kept_field_before_the_discriminator_is_read() {
+    let data = [&[9, 1, 2, 3, 4, 5, 6, 7, 8][..], &5_u64.to_le_bytes()].concat();
+
+    let Event::KeyAfterBump { args, .. } = resolve(&data) else {
+        panic!("expected KeyAfterBump");
+    };
+
+    assert_eq!((args.bump, args.amount), (9, 5));
+}
