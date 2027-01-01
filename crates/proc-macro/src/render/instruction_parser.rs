@@ -878,8 +878,6 @@ pub fn instruction_parser(
 
                     // Skip standalone CPI events — they are collected by the
                     // parent instruction's parse call below.
-                    const EVENT_IX_TAG: &[u8] = &[#(#event_ix_tag),*];
-
                     if ix_update.data.starts_with(EVENT_IX_TAG) {
                         return Err(ParseError::Filtered);
                     }
@@ -972,12 +970,8 @@ pub fn instruction_parser(
                     // Anchor programs emit events as self-CPI instructions whose data
                     // starts with the event tag. These are not real instructions and
                     // would fail discriminator matching, so filter them out.
-                    {
-                        const EVENT_IX_TAG: &[u8] = &[#(#event_ix_tag),*];
-
-                        if ix_update.data.starts_with(EVENT_IX_TAG) {
-                            return Err(ParseError::Filtered);
-                        }
+                    if ix_update.data.starts_with(EVENT_IX_TAG) {
+                        return Err(ParseError::Filtered);
                     }
 
                     resolve_instruction_default(
@@ -1007,6 +1001,9 @@ pub fn instruction_parser(
         #(#helper_fns)*
 
         #disc_consts_impl
+
+        // Data prefix of a self-CPI event. Both instruction parsers skip it.
+        const EVENT_IX_TAG: &[u8] = &[#(#event_ix_tag),*];
 
         ///
         /// Default instruction resolution using discriminator matching.
@@ -1049,6 +1046,9 @@ pub fn instruction_parser(
         ///
         /// Use this instead of [`InstructionParser`] when you need to override
         /// how instructions with shared discriminators are resolved.
+        ///
+        /// It skips self-CPI events and returns no events, even with `program-events`.
+        /// Use [`InstructionParser`] to get events.
         ///
         /// # Example
         ///
@@ -1094,6 +1094,11 @@ pub fn instruction_parser(
                 ix_update: &::shipstern_core::instruction::InstructionUpdate,
             ) -> ParseResult<Self::Output> {
                 if *ix_update.program != PROGRAM_ID {
+                    return Err(ParseError::Filtered);
+                }
+
+                // Self-CPI events are not instructions, so skip them before the resolver.
+                if ix_update.data.starts_with(EVENT_IX_TAG) {
                     return Err(ParseError::Filtered);
                 }
 
