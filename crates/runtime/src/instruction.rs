@@ -60,10 +60,11 @@ impl InstructionPipeline {
     /// the sub-pipelines.
     ///
     /// # Errors
-    /// Returns an error if any of the sub-pipelines return an error.
+    /// Returns an error if any of the sub-pipelines return an error, or if the instruction tree
+    /// does not build. A transaction that every sub-pipeline's filter rejects returns `Ok`
+    /// without a build, even if it is malformed.
     pub async fn handle(&self, txn: &TransactionUpdate) -> Result<(), PipelineErrors> {
         let mut err = None;
-        let ixs = build_instructions(txn, Self::ID)?;
 
         // Members share one server filter, so skip each one whose own filter rejects the transaction.
         let skip: SmallVec<[bool; 8]> = self
@@ -74,6 +75,12 @@ impl InstructionPipeline {
                     .is_some_and(|f| !transaction_matches(f, txn))
             })
             .collect();
+
+        if skip.iter().all(|&skip| skip) {
+            return Ok(());
+        }
+
+        let ixs = build_instructions(txn, Self::ID)?;
 
         // Fan every instruction (walking the full CPI tree) out to every parser;
         // parsers self-filter by program id via ParseError::Filtered. See the
@@ -549,6 +556,26 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_broken_transaction_fails_only_when_a_member_wants_it() {
+        let txn = sample_transaction(vec![CompiledInstruction {
+            program_id_index: 99,
+            accounts: vec![],
+            data: vec![],
+        }]);
+        let bundle = |include: [u8; 32]| {
+            InstructionPipeline::new(vec![Box::new(FilterPipeline::new(
+                OkParser,
+                [CountingHandler],
+                Prefilter::builder().transaction_accounts_include([include]),
+            ))])
+            .expect("non-empty pipeline")
+        };
+
+        assert!(bundle([9; 32]).handle(&txn).await.is_err());
+        assert!(bundle([5; 32]).handle(&txn).await.is_ok());
+    }
+
     const PROGRAM_A: [u8; 32] = [10u8; 32];
     const PROGRAM_B: [u8; 32] = [20u8; 32];
 
@@ -615,5 +642,34 @@ mod tests {
             2,
             "union must contain exactly both programs (merge must not drop either)"
         );
+    }
+
+    #[test]
+    fn a_cuckoo_filter_on_one_member_does_not_narrow_the_other() {
+        let plain = ProgramParser {
+            program: PROGRAM_A,
+            id: "test::ProgramA",
+        };
+        let filtered = ProgramParser {
+            program: PROGRAM_B,
+            id: "test::ProgramB",
+        };
+        let user = Prefilter::builder().transaction_cuckoo_accounts_include([[9u8; 32]]);
+        let members: Vec<BoxPipeline<'static, InstructionUpdate>> = vec![
+            Box::new(Pipeline::new(plain, [CountingHandler])),
+            Box::new(FilterPipeline::new(filtered, [CountingHandler], user)),
+        ];
+
+        let sent = InstructionPipeline::new(members)
+            .expect("non-empty pipeline")
+            .prefilter()
+            .transaction
+            .expect("transaction prefilter");
+
+        assert!(sent.accounts_required.is_empty());
+        assert!(sent.accounts_include.contains(&Pubkey::from(PROGRAM_A)));
+        assert!(sent
+            .cuckoo_accounts_include
+            .contains(&Pubkey::from([9u8; 32])));
     }
 }
