@@ -426,6 +426,41 @@ mod expansion_tests {
         );
     }
 
+    /// A key its type cannot hold must fail the build, or the account would never match.
+    #[test]
+    fn unencodable_account_key_is_reported() {
+        let idl = std::fs::read_to_string(fixture("number_account_keys.json")).expect("fixture");
+
+        for (key, reason) in [
+            ("70000", "number discriminator 70000 does not fit U16"),
+            ("-1", "a negative or decimal number key is not supported"),
+        ] {
+            let path = std::env::temp_dir()
+                .join(format!("shipstern-key{key}-{}.json", std::process::id()));
+            let number = format!(r#""number": {key} "#);
+
+            std::fs::write(&path, idl.replace(r#""number": 513 "#, &number)).expect("write");
+
+            let tokens = expand_parser_tokens(
+                &path,
+                crate::render::shipstern_parser::ParserConfig::default(),
+                false,
+            )
+            .to_string();
+
+            std::fs::remove_file(&path).expect("remove");
+
+            assert!(
+                tokens.contains("compile_error"),
+                "no compile_error for {key}"
+            );
+            assert!(
+                tokens.contains(&format!("account `keyed`: {reason}")),
+                "message missing: {tokens}",
+            );
+        }
+    }
+
     /// The deprecation fires only when an IDL envelope and macro args conflict.
     #[test]
     fn deprecation_fires_only_on_conflict() {

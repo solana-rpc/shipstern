@@ -120,7 +120,7 @@ pub struct CpiEventEnvelope {
 
 /// Decode without the shared helper's `expect`, so a malformed envelope
 /// discriminator reaches `compile_error!` instead of panicking the macro.
-fn try_decode_bytes(bytes: &codama_nodes::BytesValueNode) -> Option<Vec<u8>> {
+pub(crate) fn try_decode_bytes(bytes: &codama_nodes::BytesValueNode) -> Option<Vec<u8>> {
     match bytes.encoding {
         codama_nodes::BytesEncoding::Base16 => hex::decode(crate::utils::pad_hex(&bytes.data)).ok(),
         codama_nodes::BytesEncoding::Base58 => bs58::decode(&bytes.data).into_vec().ok(),

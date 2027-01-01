@@ -1,8 +1,9 @@
 use codama_nodes::InstructionNode;
 
 use crate::intermediate_representation::{
-    helpers::build_fields_ir, FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr,
-    OptionEncodingIr, ScalarIr, SchemaIr, TypeIr, TypeKindIr,
+    helpers::{build_fields_ir, discriminator_prefix_len},
+    FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, OptionEncodingIr, ScalarIr, SchemaIr,
+    TypeIr, TypeKindIr,
 };
 
 ///
@@ -156,7 +157,14 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
         kind: TypeKindIr::Instruction,
     });
 
-    let arg_fields = build_fields_ir(&args_name, &ix.arguments, ir, TypeKindIr::Helper);
+    let prefix_len = discriminator_prefix_len(&ix.arguments, &ix.discriminators, ir);
+    let arg_fields = build_fields_ir(
+        &args_name,
+        &ix.arguments,
+        prefix_len,
+        ir,
+        TypeKindIr::Helper,
+    );
 
     // Skip the args wrapper when it shares a top-level DefinedType's name: the
     // schema keeps the flat type, so the wrapper would nest one layer too deep.
