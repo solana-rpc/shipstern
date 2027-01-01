@@ -7,11 +7,11 @@ use quote::quote;
 use syn::LitStr;
 
 use crate::intermediate_representation::{
-    FieldIr, FieldTypeIr, LabelIr, OptionPrefixIr, ScalarIr, SchemaIr,
+    FieldIr, FieldTypeIr, LabelIr, ListCountIr, OptionPrefixIr, ScalarIr, SchemaIr,
 };
 
 /// The Codama length prefix of a size-prefixed field, `None` for every other field type.
-fn prefix_of(field_type: &FieldTypeIr) -> Option<(NumberFormat, Endianness)> {
+pub(super) fn prefix_of(field_type: &FieldTypeIr) -> Option<(NumberFormat, Endianness)> {
     match field_type {
         FieldTypeIr::Scalar(
             ScalarIr::SizePrefixedBytes { format, endian }
@@ -81,7 +81,7 @@ pub fn attrs(field: &FieldIr, path_prefix: &str) -> TokenStream {
             }
         },
 
-        LabelIr::Repeated => (
+        LabelIr::Repeated(_) => (
             format!("{path_prefix}borsh_deserialize_vec_size_prefixed::<{prefix}, _, _>"),
             format!("{path_prefix}borsh_serialize_vec_size_prefixed::<{prefix}, _, _>"),
         ),
@@ -108,7 +108,7 @@ pub fn attrs(field: &FieldIr, path_prefix: &str) -> TokenStream {
 }
 
 /// The marker type implementing `ShipsternSizePrefix` for this Codama prefix.
-fn prefix_type(
+pub(super) fn prefix_type(
     format: NumberFormat,
     endian: Endianness,
     path_prefix: &str,
@@ -117,8 +117,7 @@ fn prefix_type(
     if format == NumberFormat::ShortU16 {
         assert!(
             endian == Endianness::Le,
-            "field `{field_name}`: a shortU16 byte length prefix has no endianness; drop `endian: \
-             be`"
+            "field `{field_name}`: a shortU16 length prefix has no endianness; drop `endian: be`"
         );
 
         return format!("{path_prefix}ShipsternShortU16SizePrefix");
@@ -131,8 +130,8 @@ fn prefix_type(
         NumberFormat::U64 => 8,
         NumberFormat::U128 => 16,
         other => panic!(
-            "field `{field_name}`: unsupported byte length prefix: {other:?}; expected an \
-             unsigned integer"
+            "field `{field_name}`: unsupported length prefix: {other:?}; expected an unsigned \
+             integer"
         ),
     };
 
@@ -142,31 +141,38 @@ fn prefix_type(
 }
 
 /// The generic codecs the field attrs point at, emitted once per program module.
-/// Empty when no field in the schema carries a non-native length prefix.
+/// Empty when no field in the schema carries a non-native length prefix. The prefix readers
+/// also serve the list counts of [`super::list_count`].
 pub fn helpers(schema_ir: &SchemaIr) -> TokenStream {
-    let fields: Vec<&FieldIr> = schema_ir
-        .types
-        .iter()
-        .flat_map(|type_ir| &type_ir.fields)
+    let all_fields = || schema_ir.types.iter().flat_map(|type_ir| &type_ir.fields);
+    let fields: Vec<&FieldIr> = all_fields()
         .filter(|field| prefix_of(&field.field_type).is_some())
         .collect();
 
-    if fields.is_empty() {
+    let count_formats = all_fields().filter_map(|field| match &field.label {
+        LabelIr::Repeated(ListCountIr::Prefixed(format, _)) => Some(*format),
+        _ => None,
+    });
+    let formats: Vec<NumberFormat> = fields
+        .iter()
+        .filter_map(|field| Some(prefix_of(&field.field_type)?.0))
+        .chain(count_formats)
+        .collect();
+
+    if formats.is_empty() {
         return quote! {};
     }
 
     // Emit only what the schema reaches; an unused helper is a dead_code warning downstream.
     let uses = |predicate: &dyn Fn(&FieldIr) -> bool| fields.iter().any(|field| predicate(field));
 
-    let is_short_u16 = |field: &FieldIr| {
-        matches!(
-            prefix_of(&field.field_type),
-            Some((NumberFormat::ShortU16, _))
-        )
-    };
-
-    let number_prefix = uses(&|field| !is_short_u16(field)).then(number_size_prefix);
-    let short_u16_prefix = uses(&is_short_u16).then(short_u16_size_prefix);
+    let number_prefix = formats
+        .iter()
+        .any(|format| *format != NumberFormat::ShortU16)
+        .then(number_size_prefix);
+    let short_u16_prefix = formats
+        .contains(&NumberFormat::ShortU16)
+        .then(short_u16_size_prefix);
 
     let optional = uses(&|field| {
         matches!(&field.label, LabelIr::Optional(encoding)
@@ -180,27 +186,14 @@ pub fn helpers(schema_ir: &SchemaIr) -> TokenStream {
     })
     .then(short_u16_optional_size_prefixed);
 
-    let repeated = uses(&|field| matches!(field.label, LabelIr::Repeated)).then(vec_size_prefixed);
+    let repeated = uses(&|field| matches!(field.label, LabelIr::Repeated(ListCountIr::Borsh)))
+        .then(vec_size_prefixed);
 
     let fixed_array = uses(&|field| matches!(field.label, LabelIr::FixedArray(_)))
         .then(fixed_array_size_prefixed);
 
-    let singular = singular_size_prefixed();
+    let singular = (!fields.is_empty()).then(singular_size_prefixed);
 
-    quote! {
-        #singular
-        #number_prefix
-        #short_u16_prefix
-        #optional
-        #short_u16_optional
-        #repeated
-        #fixed_array
-    }
-}
-
-/// The two traits every size-prefixed codec is generic over -- the length prefix and the
-/// payload behind it -- plus the singular codec the label helpers all delegate to.
-fn singular_size_prefixed() -> TokenStream {
     quote! {
         /// A Codama length prefix that borsh does not write natively.
         trait ShipsternSizePrefix {
@@ -214,6 +207,20 @@ fn singular_size_prefixed() -> TokenStream {
             ) -> ::core::result::Result<(), ::borsh::io::Error>;
         }
 
+        #singular
+        #number_prefix
+        #short_u16_prefix
+        #optional
+        #short_u16_optional
+        #repeated
+        #fixed_array
+    }
+}
+
+/// The payload trait every size-prefixed codec is generic over, plus the singular codec the
+/// label helpers all delegate to.
+fn singular_size_prefixed() -> TokenStream {
+    quote! {
         /// A payload carried behind a length prefix: `Vec<u8>` for bytes, `String` for a
         /// UTF-8 string.
         trait ShipsternSizePrefixed: Sized {
@@ -321,7 +328,7 @@ fn number_size_prefix() -> TokenStream {
 
                 u64::try_from(length).map_err(|_| ::borsh::io::Error::new(
                     ::borsh::io::ErrorKind::InvalidData,
-                    "byte length exceeds u64",
+                    "length prefix exceeds u64",
                 ))
             }
 
@@ -334,7 +341,7 @@ fn number_size_prefix() -> TokenStream {
                 if PREFIX_BYTES < 16 && length >> (PREFIX_BYTES * 8) != 0 {
                     return ::core::result::Result::Err(::borsh::io::Error::new(
                         ::borsh::io::ErrorKind::InvalidInput,
-                        "byte length overflow",
+                        "length prefix overflow",
                     ));
                 }
 
@@ -372,7 +379,7 @@ fn short_u16_size_prefix() -> TokenStream {
                     if (index == 2 && byte > 3) || (index > 0 && byte == 0) {
                         return ::core::result::Result::Err(::borsh::io::Error::new(
                             ::borsh::io::ErrorKind::InvalidData,
-                            "invalid short_u16 byte length",
+                            "invalid short_u16 length prefix",
                         ));
                     }
 
@@ -392,7 +399,7 @@ fn short_u16_size_prefix() -> TokenStream {
             ) -> ::core::result::Result<(), ::borsh::io::Error> {
                 let mut length = u16::try_from(length).map_err(|_| ::borsh::io::Error::new(
                     ::borsh::io::ErrorKind::InvalidInput,
-                    "byte length overflow",
+                    "length prefix overflow",
                 ))?;
 
                 loop {
@@ -560,6 +567,21 @@ fn fixed_array_size_prefixed() -> TokenStream {
                 writer,
                 borsh_serialize_size_prefixed::<P, T, W>,
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_signed_or_float_prefix_fails_the_build() {
+        for format in [NumberFormat::I32, NumberFormat::F32] {
+            assert!(
+                std::panic::catch_unwind(|| prefix_type(format, Endianness::Le, "", "items"))
+                    .is_err()
+            );
         }
     }
 }

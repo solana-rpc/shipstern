@@ -1,7 +1,10 @@
 use codama_nodes::AccountNode;
 
 use crate::intermediate_representation::{
-    helpers::{build_fields_ir, discriminator_prefix_len, unwrap_nested_struct},
+    helpers::{
+        assert_no_bounded_remainder, build_fields_ir, discriminator_prefix_len,
+        unwrap_nested_struct,
+    },
     SchemaIr, TypeIr, TypeKindIr,
 };
 
@@ -50,6 +53,7 @@ pub fn build_accounts(accounts: &[AccountNode], ir: &mut SchemaIr) {
 
         // AccountNode.data is NestedTypeNode<StructTypeNode> in Codama.
         let struct_type_node = unwrap_nested_struct(&account.data);
+        assert_no_bounded_remainder(&name, &account.data.clone().into(), ir);
 
         let fields = &struct_type_node.fields;
         let prefix_len = discriminator_prefix_len(fields, &account.discriminators, ir);

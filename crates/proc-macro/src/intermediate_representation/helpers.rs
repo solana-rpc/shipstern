@@ -1,6 +1,6 @@
 use crate::intermediate_representation::{
-    FieldIr, FieldTypeIr, LabelIr, OptionEncodingIr, OptionPrefixIr, ScalarIr, SchemaIr, TypeIr,
-    TypeKindIr,
+    FieldIr, FieldTypeIr, LabelIr, ListCountIr, OptionEncodingIr, OptionPrefixIr, ScalarIr,
+    SchemaIr, TypeIr, TypeKindIr,
 };
 
 /// Common interface for field-like nodes from Codama (both struct fields and instruction arguments).
@@ -108,6 +108,8 @@ pub fn build_fields_ir(
     ir: &mut SchemaIr,
     tuple_msg_kind: TypeKindIr,
 ) -> Vec<FieldIr> {
+    assert_reads_to_end_last(parent_name, fields.iter().map(FieldLikeNode::r#type), ir);
+
     let mut out = Vec::new();
     let mut tag: u32 = 0;
     let mut seen_names: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
@@ -333,7 +335,7 @@ pub fn materialize_type(
     ir: &mut SchemaIr,
     kind: &TypeKindIr,
 ) -> (LabelIr, FieldTypeIr) {
-    use codama_nodes::{Endianness, NumberFormat, TypeNode as T};
+    use codama_nodes::{Endianness, NestedTypeNodeTrait, NumberFormat, TypeNode as T};
 
     match type_node {
         T::Struct(struct_type) => {
@@ -388,12 +390,29 @@ pub fn materialize_type(
             };
             let (inner_label, inner_type) = materialize_type(&inner_base, &array.item, ir, kind);
 
+            assert!(
+                !ir.reads_to_end(&array.item),
+                "list `{base_name}`: an item reads to the end of the data, so no item can follow \
+                 it"
+            );
+
             // After the item, so an unsupported item fails with its own message.
             let outer_label = match &*array.count {
                 codama_nodes::CountNode::Fixed(fixed) => {
                     LabelIr::FixedArray(crate::utils::as_index(fixed.value))
                 },
-                _ => counted_list_label(base_name, &array.item, ir),
+                codama_nodes::CountNode::Prefixed(prefixed) => {
+                    let prefix = prefixed.prefix.get_nested_type_node();
+                    let count = match (prefix.format, prefix.endian) {
+                        (NumberFormat::U32, Endianness::Le) => ListCountIr::Borsh,
+                        (format, endian) => ListCountIr::Prefixed(format, endian),
+                    };
+
+                    counted_list_label(base_name, count, &array.item, ir)
+                },
+                codama_nodes::CountNode::Remainder(_) => {
+                    counted_list_label(base_name, ListCountIr::Remainder, &array.item, ir)
+                },
             };
 
             if matches!(inner_label, LabelIr::Singular) {
@@ -461,16 +480,54 @@ pub fn materialize_type(
     }
 }
 
-/// The label of a counted list. Generated parsers read any count as a u32 LE, and
-/// an item that can read no input must be zero-sized in Rust, so that borsh rejects the list.
-fn counted_list_label(base_name: &str, item: &codama_nodes::TypeNode, ir: &SchemaIr) -> LabelIr {
+/// A list with no count takes all bytes that are left, so no value can follow it.
+pub(super) fn assert_reads_to_end_last<'a>(
+    parent_name: &str,
+    types: impl DoubleEndedIterator<Item = &'a codama_nodes::TypeNode>,
+    ir: &SchemaIr,
+) {
     assert!(
-        ir.min_wire_size(item) > 0 || ir.is_zero_sized_rust_type(item),
+        !types.rev().skip(1).any(|ty| ir.reads_to_end(ty)),
+        "`{parent_name}`: a list with no count reads to the end of the data, so it must be last"
+    );
+}
+
+/// A wrapper that ends the struct early also ends its last list, and generated parsers do not read it.
+pub(super) fn assert_no_bounded_remainder(
+    name: &str,
+    data: &codama_nodes::TypeNode,
+    ir: &SchemaIr,
+) {
+    use codama_nodes::TypeNode as T;
+
+    match data {
+        T::Struct(_) => {},
+        T::HiddenPrefix(w) => assert_no_bounded_remainder(name, &w.r#type, ir),
+        _ => assert!(
+            !event_struct(data).is_ok_and(|s| ir.reads_to_end(&T::Struct(s.clone()))),
+            "`{name}`: a list with no count cannot be inside a fixed size, a size prefix or a \
+             suffix"
+        ),
+    }
+}
+
+/// The label of a list with no fixed count. Each item must read at least 1 byte, so that the
+/// input bounds the list. An item that is zero-sized in Rust passes with a borsh count, because
+/// borsh rejects that list.
+fn counted_list_label(
+    base_name: &str,
+    count: ListCountIr,
+    item: &codama_nodes::TypeNode,
+    ir: &SchemaIr,
+) -> LabelIr {
+    assert!(
+        ir.min_wire_size(item) > 0
+            || (count == ListCountIr::Borsh && ir.is_zero_sized_rust_type(item)),
         "list `{base_name}`: items that can read 0 bytes are not supported; the count would not \
          be bounded by the input"
     );
 
-    LabelIr::Repeated
+    LabelIr::Repeated(count)
 }
 
 fn option_encoding(
@@ -579,6 +636,8 @@ fn materialize_tuple_message(
     ir: &mut SchemaIr,
     kind: &TypeKindIr,
 ) -> String {
+    assert_reads_to_end_last(tuple_msg_name, tuple.items.iter(), ir);
+
     let mut fields = Vec::new();
 
     for (i, item) in tuple.items.iter().enumerate() {
@@ -723,13 +782,17 @@ pub fn event_struct(
 #[cfg(test)]
 mod tests {
     use codama_nodes::{
-        AmountTypeNode, ArrayTypeNode, BytesTypeNode, ConstantDiscriminatorNode, ConstantValueNode,
-        DefinedTypeLinkNode, EnumEmptyVariantTypeNode, EnumTypeNode, FixedSizeTypeNode,
-        NumberTypeNode, NumberValueNode, OptionTypeNode, ShortU16, StringTypeNode,
-        StructFieldTypeNode, StructTypeNode, TypeNode, U16, U32, U64, U8,
+        AccountNode, AmountTypeNode, ArrayTypeNode, BytesTypeNode, ConstantDiscriminatorNode,
+        ConstantValueNode, DefinedTypeLinkNode, EnumEmptyVariantTypeNode, EnumTypeNode, EventNode,
+        FixedSizeTypeNode, HiddenPrefixTypeNode, HiddenSuffixTypeNode, NumberTypeNode,
+        NumberValueNode, OptionTypeNode, ShortU16, SizePrefixTypeNode, StringTypeNode,
+        StructFieldTypeNode, StructTypeNode, TupleTypeNode, TypeNode, U16, U32, U64, U8,
     };
 
     use super::*;
+    use crate::intermediate_representation::{
+        build_accounts::build_accounts, build_events_schema::build_events_schema,
+    };
 
     fn list_label(list: ArrayTypeNode) -> LabelIr {
         let (label, _) = materialize_type(
@@ -758,6 +821,47 @@ mod tests {
     #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
     fn zero_size_bytes_fail_the_build() {
         list_label(ArrayTypeNode::prefixed(bytes(0), NumberTypeNode::le(U32)));
+    }
+
+    /// A list with no count takes the bytes of every value after it, also from inside another type.
+    #[test]
+    fn a_remainder_list_that_is_not_last_fails_the_build() {
+        let rest = || ArrayTypeNode::remainder(NumberTypeNode::le(U8));
+        let holder = || StructTypeNode::new(vec![StructFieldTypeNode::new("rest", rest())]);
+        let build = |ty: TypeNode| {
+            std::panic::catch_unwind(|| {
+                materialize_type("Data", &ty, &mut SchemaIr::default(), &TypeKindIr::Helper)
+            })
+        };
+        let pair = |first: TypeNode| {
+            StructTypeNode::new(vec![
+                StructFieldTypeNode::new("first", first),
+                StructFieldTypeNode::new("second", NumberTypeNode::le(U8)),
+            ])
+        };
+
+        for ty in [
+            TypeNode::Struct(pair(rest().into())),
+            TypeNode::Struct(pair(holder().into())),
+            TypeNode::Struct(pair(OptionTypeNode::new(rest()).into())),
+            TypeNode::Tuple(TupleTypeNode::new(vec![
+                rest().into(),
+                NumberTypeNode::le(U8).into(),
+            ])),
+            TypeNode::Array(ArrayTypeNode::prefixed(
+                StructTypeNode::new(vec![
+                    StructFieldTypeNode::new("tag", NumberTypeNode::le(U8)),
+                    StructFieldTypeNode::new("rest", rest()),
+                ]),
+                NumberTypeNode::le(U8),
+            )),
+        ] {
+            let message = *build(ty).unwrap_err().downcast::<String>().unwrap();
+
+            assert!(message.contains("reads to the end"), "{message}");
+        }
+
+        assert!(build(holder().into()).is_ok());
     }
 
     #[test]
@@ -878,7 +982,17 @@ mod tests {
             NumberTypeNode::le(U32),
         ));
 
-        assert!(matches!(label, LabelIr::Repeated));
+        assert!(matches!(label, LabelIr::Repeated(ListCountIr::Borsh)));
+    }
+
+    /// Borsh does not read this list, so nothing rejects the zero-sized items at run time.
+    #[test]
+    #[should_panic(expected = "list `Items`: items that can read 0 bytes are not supported")]
+    fn an_empty_struct_item_with_a_u64_count_fails_the_build() {
+        list_label(ArrayTypeNode::prefixed(
+            StructTypeNode::new(vec![]),
+            NumberTypeNode::le(U64),
+        ));
     }
 
     /// The `Vec<u8>` field makes the struct non-zero-sized, so borsh would loop on the count.
@@ -928,7 +1042,7 @@ mod tests {
         ] {
             let label = list_label(ArrayTypeNode::prefixed(item, NumberTypeNode::le(U32)));
 
-            assert!(matches!(label, LabelIr::Repeated));
+            assert!(matches!(label, LabelIr::Repeated(ListCountIr::Borsh)));
         }
     }
 
@@ -951,5 +1065,55 @@ mod tests {
             ir.min_wire_size(&TypeNode::Link(DefinedTypeLinkNode::new("node"))),
             1
         );
+    }
+
+    /// The suffix or the size ends the list, but the generated parser would read past it.
+    #[test]
+    fn a_remainder_list_inside_a_bounded_struct_fails_the_build() {
+        let list = || {
+            StructTypeNode::new(vec![StructFieldTypeNode::new(
+                "rest",
+                ArrayTypeNode::remainder(NumberTypeNode::le(U8)),
+            )])
+        };
+        let fails = |data: TypeNode| {
+            let account = data
+                .clone()
+                .try_into()
+                .map(|data| AccountNode {
+                    data,
+                    ..AccountNode::new("a", list())
+                })
+                .unwrap();
+            let event = EventNode::new("e", data);
+
+            let account = std::panic::catch_unwind(|| {
+                build_accounts(&[account], &mut SchemaIr::default());
+            });
+            let event = std::panic::catch_unwind(|| {
+                build_events_schema(&[event], None, &mut SchemaIr::default());
+            });
+
+            (account.is_err(), event.is_err())
+        };
+
+        for data in [
+            TypeNode::FixedSize(FixedSizeTypeNode::new(list(), 4)),
+            TypeNode::HiddenSuffix(HiddenSuffixTypeNode::new(list(), vec![])),
+            TypeNode::SizePrefix(SizePrefixTypeNode::new(list(), NumberTypeNode::le(U32))),
+            TypeNode::HiddenPrefix(HiddenPrefixTypeNode::new(
+                TypeNode::FixedSize(FixedSizeTypeNode::new(list(), 4)),
+                vec![],
+            )),
+        ] {
+            assert_eq!(fails(data), (true, true));
+        }
+
+        for data in [
+            TypeNode::Struct(list()),
+            TypeNode::HiddenPrefix(HiddenPrefixTypeNode::new(list(), vec![])),
+        ] {
+            assert_eq!(fails(data), (false, false));
+        }
     }
 }

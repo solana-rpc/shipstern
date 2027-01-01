@@ -2,8 +2,8 @@ use codama_nodes::InstructionNode;
 
 use crate::intermediate_representation::{
     helpers::{build_fields_ir, discriminator_prefix_len},
-    FieldIr, FieldTypeIr, LabelIr, OneofIr, OneofVariantIr, OptionEncodingIr, ScalarIr, SchemaIr,
-    TypeIr, TypeKindIr,
+    FieldIr, FieldTypeIr, LabelIr, ListCountIr, OneofIr, OneofVariantIr, OptionEncodingIr,
+    ScalarIr, SchemaIr, TypeIr, TypeKindIr,
 };
 
 ///
@@ -144,7 +144,7 @@ fn build_instruction_messages(ix: &InstructionNode, ir: &mut SchemaIr) {
         account_fields.push(FieldIr {
             name: "remaining_accounts".to_string(),
             tag: (account_fields.len() + 1) as u32,
-            label: LabelIr::Repeated,
+            label: LabelIr::Repeated(ListCountIr::Borsh),
             field_type: FieldTypeIr::Scalar(ScalarIr::PublicKey),
         });
     }
