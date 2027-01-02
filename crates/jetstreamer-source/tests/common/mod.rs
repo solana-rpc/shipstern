@@ -17,7 +17,7 @@ use shipstern::{
 };
 use shipstern_core::{ParseResult, Parser, Prefilter, TransactionUpdate};
 use shipstern_jetstream_source::{
-    init_process_env, JetstreamSource, JetstreamSourceConfig, SlotRangeConfig,
+    init_process_env, JetstreamSource, JetstreamSourceConfig, ProcessEnvConfig, SlotRangeConfig,
 };
 use tokio::sync::broadcast;
 
@@ -69,19 +69,28 @@ pub fn config(
 }
 
 ///
-/// Point the firehose at `archive` at turbo pace, then build a multi-thread Tokio runtime.
+/// Point the firehose at `config.archive_url` at turbo pace, then build a multi-thread Tokio
+/// runtime.
 ///
 /// # Safety
 ///
 /// No other thread may read or write the environment during the call, so keep one test per file.
 ///
-pub unsafe fn setup(config: &JetstreamSourceConfig, archive: &str) -> tokio::runtime::Runtime {
+pub unsafe fn setup(config: &JetstreamSourceConfig) -> tokio::runtime::Runtime {
     // SAFETY: the caller keeps other threads off the environment.
     unsafe {
         init_process_env(config);
-        std::env::set_var("JETSTREAMER_HTTP_BASE_URL", archive);
         std::env::set_var("JETSTREAMER_TURBO", "1");
     }
+
+    assert_eq!(
+        std::env::var("JETSTREAMER_HTTP_BASE_URL").as_deref(),
+        Ok(config.archive_url.as_str()),
+        "init_process_env must wire archive_url to JETSTREAMER_HTTP_BASE_URL"
+    );
+    ProcessEnvConfig::from_config(config)
+        .validate_matches(&ProcessEnvConfig::from_process())
+        .expect("process env must match config after init_process_env");
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

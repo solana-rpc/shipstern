@@ -20,7 +20,7 @@ fn dropping_the_runtime_stops_the_firehose_while_downloads_fail() {
 
     // SAFETY: no other test runs in this process, and the archive thread and libtest's main
     // thread do not touch the environment.
-    let rt = unsafe { setup(&config, &archive) };
+    let rt = unsafe { setup(&config) };
 
     rt.block_on(async {
         let runtime = runtime(config);

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -13,7 +13,7 @@ use shipstern::{
     sources::{FromConfig, SourceContext, SourceExitStatus, SourceTrait},
     Error as ShipsternError,
 };
-use shipstern_core::Filters;
+use shipstern_core::{Filters, Pubkey, TransactionPrefilter};
 use tokio::{
     sync::{broadcast, broadcast::error::RecvError, mpsc, mpsc::Sender},
     task::JoinHandle,
@@ -28,6 +28,7 @@ use yellowstone_grpc_proto::{
 };
 
 type SharedError = Box<dyn std::error::Error + Send + Sync + 'static>;
+type EntryBuffer = HashMap<u64, BTreeMap<usize, EntryData>>;
 
 /// Dedicated side-channel event surfaced for skipped slots during backfill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +43,7 @@ pub struct PossibleLeaderSkippedEvent {
 /// [`connect`] then validates that the process env still matches.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessEnvConfig {
+    pub archive_url: String,
     pub network: String,
     pub compact_index_base_url: String,
     pub network_capacity_mb: String,
@@ -51,6 +53,7 @@ impl ProcessEnvConfig {
     /// Extract the expected env configuration from a [`JetstreamSourceConfig`].
     pub fn from_config(config: &JetstreamSourceConfig) -> Self {
         Self {
+            archive_url: config.archive_url.clone(),
             network: config.network.clone(),
             compact_index_base_url: config.compact_index_base_url.clone(),
             network_capacity_mb: config.network_capacity_mb.to_string(),
@@ -60,6 +63,7 @@ impl ProcessEnvConfig {
     /// Snapshot the *current* process environment.
     pub fn from_process() -> Self {
         Self {
+            archive_url: std::env::var("JETSTREAMER_HTTP_BASE_URL").unwrap_or_default(),
             network: std::env::var("JETSTREAMER_NETWORK").unwrap_or_default(),
             compact_index_base_url: std::env::var("JETSTREAMER_COMPACT_INDEX_BASE_URL")
                 .unwrap_or_default(),
@@ -77,6 +81,7 @@ impl ProcessEnvConfig {
     /// exist is undefined behaviour on most platforms.
     pub unsafe fn apply(&self) {
         unsafe {
+            std::env::set_var("JETSTREAMER_HTTP_BASE_URL", &self.archive_url);
             std::env::set_var("JETSTREAMER_NETWORK", &self.network);
             std::env::set_var(
                 "JETSTREAMER_COMPACT_INDEX_BASE_URL",
@@ -90,6 +95,12 @@ impl ProcessEnvConfig {
     pub fn validate_matches(&self, actual: &ProcessEnvConfig) -> Result<(), Error> {
         let mut mismatches = Vec::new();
 
+        if self.archive_url != actual.archive_url {
+            mismatches.push(format!(
+                "JETSTREAMER_HTTP_BASE_URL: expected {:?}, got {:?}",
+                self.archive_url, actual.archive_url
+            ));
+        }
         if self.network != actual.network {
             mismatches.push(format!(
                 "JETSTREAMER_NETWORK: expected {:?}, got {:?}",
@@ -155,10 +166,90 @@ struct FilterMatches {
     block: Vec<String>,
     block_meta: Vec<String>,
     slot: Vec<String>,
-    transaction: Vec<String>,
+    transaction: Vec<(String, TransactionPrefilter)>,
     /// True iff any block filter requested `include_entries`. When false we
     /// skip the per-entry buffering work entirely.
     wants_entries: bool,
+}
+
+fn shutdown_interrupted_error() -> SharedError {
+    Box::new(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "shutdown requested",
+    ))
+}
+
+fn transaction_matches(filter: &TransactionPrefilter, tx_data: &TransactionData) -> bool {
+    let is_failed = tx_data.transaction_status_meta.status.is_err();
+    if filter
+        .failed
+        .is_some_and(|want_failed| want_failed != is_failed)
+    {
+        return false;
+    }
+
+    if filter
+        .vote
+        .is_some_and(|want_vote| want_vote != tx_data.is_vote)
+    {
+        return false;
+    }
+
+    if let Some(signature) = &filter.signature {
+        let mut decoded = [0u8; 64];
+        let matches_signature = shipstern_core::bs58::decode(signature).onto(&mut decoded)
+            == Ok(64)
+            && tx_data.signature.as_ref() == decoded.as_slice();
+        if !matches_signature {
+            return false;
+        }
+    }
+
+    let needs_keys = !filter.accounts_include.is_empty()
+        || !filter.cuckoo_accounts_include.is_empty()
+        || !filter.accounts_required.is_empty()
+        || !filter.accounts_exclude.is_empty();
+    if !needs_keys {
+        return true;
+    }
+
+    let keys = || {
+        tx_data
+            .transaction
+            .message
+            .static_account_keys()
+            .iter()
+            .chain(&tx_data.transaction_status_meta.loaded_addresses.writable)
+            .chain(&tx_data.transaction_status_meta.loaded_addresses.readonly)
+            .map(|k| Pubkey::new(k.to_bytes()))
+    };
+
+    let has_include =
+        !filter.accounts_include.is_empty() || !filter.cuckoo_accounts_include.is_empty();
+    if has_include {
+        let included = (!filter.accounts_include.is_empty()
+            && keys().any(|k| filter.accounts_include.contains(&k)))
+            || (!filter.cuckoo_accounts_include.is_empty()
+                && keys().any(|k| filter.cuckoo_accounts_include.contains(&k)));
+        if !included {
+            return false;
+        }
+    }
+
+    if !filter.accounts_required.is_empty()
+        && !filter
+            .accounts_required
+            .iter()
+            .all(|required| keys().any(|k| k == *required))
+    {
+        return false;
+    }
+
+    if !filter.accounts_exclude.is_empty() && keys().any(|k| filter.accounts_exclude.contains(&k)) {
+        return false;
+    }
+
+    true
 }
 
 struct ShipsternStreamHandler {
@@ -168,17 +259,20 @@ struct ShipsternStreamHandler {
     block_matches: Vec<String>,
     block_meta_matches: Vec<String>,
     slot_matches: Vec<String>,
-    transaction_matches: Vec<String>,
+    transaction_filters: Vec<(String, TransactionPrefilter)>,
     wants_entries: bool,
     // Per-slot entries from `on_entry`, drained when the slot's block is emitted.
-    // Upstream sends a slot's entries on one thread before its block, so the
-    // slot alone is a sufficient key.
-    entry_buffer: Mutex<HashMap<u64, Vec<EntryData>>>,
+    // Keyed by `entry_index` so retrying an incomplete slot overwrites replayed
+    // entries instead of duplicating them.
+    entry_buffer: Mutex<EntryBuffer>,
     // The firehose retries a failed callback with no limit, so a closed `tx`
-    // has to stop it through its shutdown signal.
+    // or fatal error has to stop it through its shutdown signal.
     shutdown: broadcast::Sender<()>,
+    shutdown_requested: AtomicBool,
     // A failed side-channel send stops the firehose before the range ends.
     side_channel_closed: AtomicBool,
+    // A poisoned entry buffer stops the firehose before the range ends.
+    entry_buffer_poisoned: AtomicBool,
 }
 
 impl ShipsternStreamHandler {
@@ -202,7 +296,7 @@ impl ShipsternStreamHandler {
             block: block_matches,
             block_meta: block_meta_matches,
             slot: slot_matches,
-            transaction: transaction_matches,
+            transaction: transaction_filters,
             wants_entries,
         } = matches;
 
@@ -212,13 +306,29 @@ impl ShipsternStreamHandler {
             block_matches,
             block_meta_matches,
             slot_matches,
-            transaction_matches,
+            transaction_filters,
             wants_entries,
             entry_buffer: Mutex::new(HashMap::new()),
-            shutdown: broadcast::channel(1).0,
+            shutdown: broadcast::channel(16).0,
+            shutdown_requested: AtomicBool::new(false),
             side_channel_closed: AtomicBool::new(false),
+            entry_buffer_poisoned: AtomicBool::new(false),
         }
     }
+
+    fn signal_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::SeqCst);
+        let _ = self.shutdown.send(());
+    }
+
+    fn wants_blocks(&self) -> bool {
+        !self.block_matches.is_empty()
+            || !self.block_meta_matches.is_empty()
+            || !self.slot_matches.is_empty()
+            || self.skipped_slots_tx.is_some()
+    }
+
+    fn wants_transactions(&self) -> bool { !self.transaction_filters.is_empty() }
 
     /// The source's exit status, from the firehose result and what the callbacks saw.
     fn exit_status<E: std::fmt::Debug>(
@@ -230,6 +340,7 @@ impl ShipsternStreamHandler {
         exit_status(
             self.tx.is_closed(),
             self.side_channel_closed.load(Ordering::Relaxed),
+            self.entry_buffer_poisoned.load(Ordering::Relaxed),
             result,
             start_slot,
             end_slot,
@@ -240,15 +351,41 @@ impl ShipsternStreamHandler {
         let mut matches = FilterMatches::default();
 
         for (filter_id, prefilter) in &filters.parsers_filters {
+            if prefilter.account.is_some() {
+                tracing::warn!(%filter_id, "The jetstreamer source sends no account updates");
+            }
+
             // 1. Block matches. Only a `block` prefilter consumes `UpdateOneof::Block`.
-            if let Some(block_filter) = &prefilter.block
-                && (block_filter.include_transactions
+            if let Some(block_filter) = &prefilter.block {
+                if block_filter.include_accounts {
+                    tracing::warn!(
+                        %filter_id,
+                        "The jetstreamer source does not populate block accounts"
+                    );
+                }
+                if block_filter.include_transactions {
+                    tracing::warn!(
+                        %filter_id,
+                        "The jetstreamer source does not populate block transactions"
+                    );
+                }
+                if !block_filter.accounts_include.is_empty()
+                    || !block_filter.cuckoo_accounts_include.is_empty()
+                {
+                    tracing::warn!(
+                        %filter_id,
+                        "The jetstreamer source does not filter blocks by account"
+                    );
+                }
+
+                if block_filter.include_transactions
                     || block_filter.include_accounts
-                    || block_filter.include_entries)
-            {
-                matches.block.push(filter_id.clone());
-                if block_filter.include_entries {
-                    matches.wants_entries = true;
+                    || block_filter.include_entries
+                {
+                    matches.block.push(filter_id.clone());
+                    if block_filter.include_entries {
+                        matches.wants_entries = true;
+                    }
                 }
             }
 
@@ -261,16 +398,25 @@ impl ShipsternStreamHandler {
             if prefilter.slot.is_some() {
                 matches.slot.push(filter_id.clone());
             }
-            // 4. Block-footer matches. The jetstreamer source does not send block footers, so
+            // 3. Block-footer matches. The jetstreamer source does not send block footers, so
             // any filter for them is effectively ignored. ( change this if the source starts sending block footers)
             if prefilter.block_footer.is_some() {
                 tracing::warn!(%filter_id, "The jetstreamer source sends no block footers");
             }
 
-            // 3. Transaction matches. The firehose can't filter by account, so any
-            // transaction prefilter receives every transaction.
-            if prefilter.transaction.is_some() {
-                matches.transaction.push(filter_id.clone());
+            // 4. Transaction matches. Prefilters are retained and evaluated per transaction
+            // before protobuf conversion.
+            if let Some(tx_filter) = &prefilter.transaction {
+                if tx_filter.token_accounts.is_some() {
+                    tracing::warn!(
+                        %filter_id,
+                        "The jetstreamer source does not support token_accounts filtering; \
+                         matching account keys only"
+                    );
+                }
+                matches
+                    .transaction
+                    .push((filter_id.clone(), tx_filter.clone()));
             }
         }
 
@@ -293,21 +439,30 @@ impl ShipsternStreamHandler {
             )),
         };
 
-        self.tx.send(Ok(update)).await.map_err(|e| {
-            let _ = self.shutdown.send(());
+        let mut shutdown_rx = self.shutdown.subscribe();
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return Err(shutdown_interrupted_error());
+        }
 
-            let error_msg = format!("Failed to send update: {}", e);
-            error!("{}", error_msg);
-            Box::new(Error::ChannelSend(error_msg)) as SharedError
-        })
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => Err(shutdown_interrupted_error()),
+            res = self.tx.send(Ok(update)) => res.map_err(|e| {
+                self.signal_shutdown();
+
+                let error_msg = format!("Failed to send update: {}", e);
+                error!("{}", error_msg);
+                Box::new(Error::ChannelSend(error_msg)) as SharedError
+            }),
+        }
     }
 
     /// Lock `entry_buffer`, converting a poisoned mutex into a structured
     /// error instead of panicking inside the hot streaming loop.
-    fn lock_entry_buffer(
-        &self,
-    ) -> Result<std::sync::MutexGuard<'_, HashMap<u64, Vec<EntryData>>>, SharedError> {
+    fn lock_entry_buffer(&self) -> Result<std::sync::MutexGuard<'_, EntryBuffer>, SharedError> {
         self.entry_buffer.lock().map_err(|poison| {
+            self.entry_buffer_poisoned.store(true, Ordering::Relaxed);
+            self.signal_shutdown();
             error!(
                 error = %poison,
                 "entry_buffer mutex poisoned; another task panicked while holding the lock"
@@ -324,7 +479,9 @@ impl ShipsternStreamHandler {
         let slot = entry.slot;
         {
             let mut buf = self.lock_entry_buffer()?;
-            buf.entry(slot).or_default().push(entry);
+            buf.entry(slot)
+                .or_default()
+                .insert(entry.entry_index, entry);
         }
 
         Ok(())
@@ -354,7 +511,7 @@ impl ShipsternStreamHandler {
                 let buffered = if self.wants_entries {
                     self.lock_entry_buffer()?.remove(&slot).unwrap_or_default()
                 } else {
-                    Vec::new()
+                    BTreeMap::new()
                 };
 
                 if self.block_matches.is_empty()
@@ -397,7 +554,7 @@ impl ShipsternStreamHandler {
                             transactions: vec![],
                             updated_account_count: 0,
                             accounts: vec![],
-                            entries: convert::entries(buffered),
+                            entries: convert::entries(buffered.into_values()),
                             entries_count: entry_count,
                             parent_slot,
                             parent_blockhash: parent_blockhash.to_string(),
@@ -465,18 +622,28 @@ impl ShipsternStreamHandler {
                 );
 
                 if let Some(skipped_slots_tx) = &self.skipped_slots_tx {
-                    skipped_slots_tx
-                        .send(PossibleLeaderSkippedEvent { slot })
-                        .await
-                        .map_err(|e| {
-                            self.side_channel_closed.store(true, Ordering::Relaxed);
-                            let _ = self.shutdown.send(());
+                    let mut shutdown_rx = self.shutdown.subscribe();
+                    if self.shutdown_requested.load(Ordering::SeqCst) {
+                        return Err(shutdown_interrupted_error());
+                    }
 
-                            let error_msg =
-                                format!("Failed to send possible leader-skipped slot: {}", e);
-                            error!("{}", error_msg);
-                            Box::new(Error::ChannelSend(error_msg)) as SharedError
-                        })?;
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.recv() => {
+                            return Err(shutdown_interrupted_error());
+                        },
+                        res = skipped_slots_tx.send(PossibleLeaderSkippedEvent { slot }) => {
+                            res.map_err(|e| {
+                                self.side_channel_closed.store(true, Ordering::Relaxed);
+                                self.signal_shutdown();
+
+                                let error_msg =
+                                    format!("Failed to send possible leader-skipped slot: {}", e);
+                                error!("{}", error_msg);
+                                Box::new(Error::ChannelSend(error_msg)) as SharedError
+                            })?;
+                        },
+                    }
                 }
             },
         }
@@ -493,8 +660,23 @@ impl ShipsternStreamHandler {
             "Processing transaction"
         );
 
-        // Use cached matches
-        if self.transaction_matches.is_empty() {
+        if self.transaction_filters.is_empty() {
+            debug!(
+                signature = ?tx_data.signature,
+                slot = tx_data.slot,
+                "No transaction filters configured, skipping transaction"
+            );
+            return Ok(());
+        }
+
+        let matched_filters: Vec<String> = self
+            .transaction_filters
+            .iter()
+            .filter(|(_, prefilter)| transaction_matches(prefilter, &tx_data))
+            .map(|(filter_id, _)| filter_id.clone())
+            .collect();
+
+        if matched_filters.is_empty() {
             debug!(
                 signature = ?tx_data.signature,
                 slot = tx_data.slot,
@@ -518,13 +700,13 @@ impl ShipsternStreamHandler {
 
         debug!(
             slot = tx_data.slot,
-            filters = ?self.transaction_matches,
+            filters = ?matched_filters,
             "Sending transaction update with {} filter matches",
-            self.transaction_matches.len()
+            matched_filters.len()
         );
 
         self.send(
-            self.transaction_matches.clone(),
+            matched_filters,
             UpdateOneof::Transaction(yellowstone_grpc_proto::geyser::SubscribeUpdateTransaction {
                 slot: tx_data.slot,
                 transaction: transaction_info,
@@ -675,8 +857,12 @@ impl SlotRangeConfig {
             },
             (None, None, Some(epoch)) => {
                 const SLOTS_PER_EPOCH: u64 = 432_000;
-                let start = epoch * SLOTS_PER_EPOCH;
-                let end = (epoch + 1) * SLOTS_PER_EPOCH;
+                let start = epoch.checked_mul(SLOTS_PER_EPOCH).ok_or_else(|| {
+                    Error::InvalidConfig(format!("epoch {epoch} overflows slot range start"))
+                })?;
+                let end = start.checked_add(SLOTS_PER_EPOCH).ok_or_else(|| {
+                    Error::InvalidConfig(format!("epoch {epoch} overflows slot range end"))
+                })?;
                 info!(
                     epoch,
                     start_slot = start,
@@ -800,23 +986,36 @@ impl JetstreamSource {
             "Starting Jetstream historical replay"
         );
 
+        if tx.is_closed() {
+            info!("Receiver dropped, Jetstream replay stopped");
+            return Ok(SourceExitStatus::ReceiverDropped);
+        }
+
         let handler = Arc::new(ShipsternStreamHandler::new(
             tx.clone(),
             config.possible_leader_skipped_tx.clone(),
             filters.clone(),
         ));
 
-        let handler_on_block = handler.clone();
-        let on_block = Some(move |_thread_id: usize, block: BlockData| {
-            let handler_callback = handler_on_block.clone();
-            async move { handler_callback.process_block(block).await }.boxed()
-        });
+        let on_block = if handler.wants_blocks() {
+            let handler_on_block = handler.clone();
+            Some(move |_thread_id: usize, block: BlockData| {
+                let handler_callback = handler_on_block.clone();
+                async move { handler_callback.process_block(block).await }.boxed()
+            })
+        } else {
+            None
+        };
 
-        let handler_on_tx = handler.clone();
-        let on_tx = Some(move |_thread_id: usize, tx: TransactionData| {
-            let handler_callback = handler_on_tx.clone();
-            async move { handler_callback.process_transaction(tx).await }.boxed()
-        });
+        let on_tx = if handler.wants_transactions() {
+            let handler_on_tx = handler.clone();
+            Some(move |_thread_id: usize, tx: TransactionData| {
+                let handler_callback = handler_on_tx.clone();
+                async move { handler_callback.process_transaction(tx).await }.boxed()
+            })
+        } else {
+            None
+        };
 
         // Register an `on_entry` callback only when at least one filter requested
         // entries; otherwise let the firehose skip entry decoding entirely.
@@ -836,20 +1035,41 @@ impl JetstreamSource {
         // A signal sent before firehose() resubscribes is lost, so keep forwarding for a re-send.
         let forwarder = config.shutdown_signal_tx.as_ref().map(|tx| {
             let mut caller_signal = tx.subscribe();
-            let shutdown = handler.shutdown.clone();
+            let forwarder_handler = handler.clone();
 
             tokio::spawn(async move {
                 while let Ok(()) | Err(RecvError::Lagged(_)) = caller_signal.recv().await {
-                    let _ = shutdown.send(());
+                    forwarder_handler.signal_shutdown();
                 }
             })
         });
 
-        // The runtime aborts this task, but the firehose workers and the forwarder are
+        // Watch for `rx` dropping during retries or quiet periods when no update is sent.
+        let receiver_watcher = {
+            let tx = tx.clone();
+            let watcher_handler = handler.clone();
+
+            tokio::spawn(async move {
+                tx.closed().await;
+                watcher_handler.signal_shutdown();
+
+                // A signal sent before firehose() resubscribes is missed; keep nudging until
+                // `ShutdownOnDrop` aborts this task.
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
+                interval.tick().await;
+                loop {
+                    interval.tick().await;
+                    watcher_handler.signal_shutdown();
+                }
+            })
+        };
+
+        // The runtime aborts this task, but the firehose workers and helper tasks are
         // detached tasks. Stop them when this future drops.
         let _stop_workers = ShutdownOnDrop {
-            shutdown: handler.shutdown.clone(),
+            handler: handler.clone(),
             forwarder,
+            receiver_watcher,
         };
 
         // `stats_interval_slots == 0` disables stats, which also avoids upstream's
@@ -897,28 +1117,31 @@ impl JetstreamSource {
     }
 }
 
-/// Sends the firehose shutdown signal and stops the forwarder when it is dropped.
+/// Sends the firehose shutdown signal and stops helper tasks when dropped.
 struct ShutdownOnDrop {
-    shutdown: broadcast::Sender<()>,
+    handler: Arc<ShipsternStreamHandler>,
     forwarder: Option<JoinHandle<()>>,
+    receiver_watcher: JoinHandle<()>,
 }
 
 impl Drop for ShutdownOnDrop {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(());
+        self.handler.signal_shutdown();
 
         if let Some(forwarder) = &self.forwarder {
             forwarder.abort();
         }
+        self.receiver_watcher.abort();
     }
 }
 
 /// Map the firehose result to the source's exit status. A closed receiver means the runtime
-/// stopped, so it wins over the firehose result. A closed side channel cut the range short,
-/// so the run fails.
+/// stopped, so it wins over the firehose result. A closed side channel or poisoned entry buffer
+/// cut the range short, so the run fails.
 fn exit_status<E: std::fmt::Debug>(
     receiver_closed: bool,
     side_channel_closed: bool,
+    entry_buffer_poisoned: bool,
     result: Result<(), (E, u64)>,
     start_slot: u64,
     end_slot: u64,
@@ -932,6 +1155,12 @@ fn exit_status<E: std::fmt::Debug>(
     if side_channel_closed {
         return Err(Error::ChannelSend(
             "possible_leader_skipped_tx receiver dropped before the range ended".to_owned(),
+        ));
+    }
+
+    if entry_buffer_poisoned {
+        return Err(Error::EntryBufferPoisoned(
+            "entry_buffer mutex poisoned during replay".to_owned(),
         ));
     }
 
@@ -1314,27 +1543,41 @@ slot-end = 2000
     #[test]
     fn a_closed_receiver_exits_with_receiver_dropped() {
         assert!(matches!(
-            exit_status::<&str>(true, false, Ok(()), 0, 10),
+            exit_status::<&str>(true, false, false, Ok(()), 0, 10),
             Ok(SourceExitStatus::ReceiverDropped)
         ));
         assert!(matches!(
-            exit_status::<&str>(false, false, Ok(()), 0, 10),
+            exit_status::<&str>(false, false, false, Ok(()), 0, 10),
             Ok(SourceExitStatus::Completed)
         ));
-        assert!(exit_status(false, false, Err(("boom", 7)), 0, 10).is_err());
+        assert!(exit_status(false, false, false, Err(("boom", 7)), 0, 10).is_err());
         assert!(
             matches!(
-                exit_status(true, false, Err(("boom", 7)), 0, 10),
+                exit_status(true, false, false, Err(("boom", 7)), 0, 10),
                 Ok(SourceExitStatus::ReceiverDropped)
             ),
             "a closed receiver wins over a firehose error"
         );
         assert!(
             matches!(
-                exit_status::<&str>(true, true, Ok(()), 0, 10),
+                exit_status::<&str>(true, true, false, Ok(()), 0, 10),
                 Ok(SourceExitStatus::ReceiverDropped)
             ),
             "a closed receiver wins over a closed side channel"
+        );
+        assert!(
+            matches!(
+                exit_status::<&str>(false, false, true, Ok(()), 0, 10),
+                Err(Error::EntryBufferPoisoned(_))
+            ),
+            "a poisoned entry buffer must not exit as Completed"
+        );
+        assert!(
+            matches!(
+                exit_status::<&str>(true, false, true, Ok(()), 0, 10),
+                Ok(SourceExitStatus::ReceiverDropped)
+            ),
+            "a closed receiver wins over a poisoned entry buffer"
         );
     }
 
@@ -1363,6 +1606,7 @@ slot-end = 2000
 
         let (updates_tx, _updates_rx) = mpsc::channel(4);
         let handler = Arc::new(ShipsternStreamHandler::new(updates_tx, None, filters));
+        let mut shutdown = handler.shutdown.subscribe();
 
         // Poison the mutex by panicking while holding the lock on a worker
         // thread. After the join, any subsequent `.lock()` returns Err.
@@ -1391,6 +1635,512 @@ slot-end = 2000
         assert!(
             matches!(downcast, Error::EntryBufferPoisoned(_)),
             "expected EntryBufferPoisoned, got {downcast:?}"
+        );
+        assert!(
+            shutdown.try_recv().is_ok(),
+            "poisoning entry_buffer must signal shutdown so firehose does not retry infinitely"
+        );
+        assert!(
+            matches!(
+                handler.exit_status::<&str>(Ok(()), 0, 10),
+                Err(Error::EntryBufferPoisoned(_))
+            ),
+            "poisoned entry_buffer must surface as an error in exit_status"
+        );
+    }
+
+    #[test]
+    fn process_env_config_tracks_and_validates_archive_url() {
+        let config = JetstreamSourceConfig {
+            archive_url: "https://mirror.example.com".to_string(),
+            range: SlotRangeConfig {
+                slot_start: Some(100),
+                slot_end: Some(200),
+                epoch: None,
+            },
+            threads: 2,
+            network: "mainnet".to_string(),
+            compact_index_base_url: "https://index.example.com".to_string(),
+            network_capacity_mb: 500,
+            sequential: false,
+            reverse: false,
+            buffer_window_bytes: None,
+            stats_interval_slots: 0,
+            possible_leader_skipped_tx: None,
+            shutdown_signal_tx: None,
+        };
+
+        let expected = ProcessEnvConfig::from_config(&config);
+        assert_eq!(expected.archive_url, "https://mirror.example.com");
+        assert!(expected.validate_matches(&expected).is_ok());
+
+        let mut actual = expected.clone();
+        actual.archive_url = "https://files.old-faithful.net".to_string();
+        let err = expected
+            .validate_matches(&actual)
+            .expect_err("mismatched archive_url must fail validation");
+        assert!(
+            matches!(err, Error::EnvMismatch(ref msg) if msg.contains("JETSTREAMER_HTTP_BASE_URL")),
+            "expected EnvMismatch mentioning JETSTREAMER_HTTP_BASE_URL, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn epoch_overflow_is_rejected() {
+        const SLOTS_PER_EPOCH: u64 = 432_000;
+
+        for epoch in [u64::MAX, u64::MAX / SLOTS_PER_EPOCH] {
+            let config = SlotRangeConfig {
+                slot_start: None,
+                slot_end: None,
+                epoch: Some(epoch),
+            };
+            let err = config
+                .to_slot_range()
+                .expect_err("overflowing epoch must return InvalidConfig");
+            assert!(
+                matches!(err, Error::InvalidConfig(_)),
+                "expected InvalidConfig for epoch {epoch}, got {err:?}"
+            );
+        }
+
+        let max_valid_epoch = (u64::MAX / SLOTS_PER_EPOCH) - 1;
+        let (start, end) = SlotRangeConfig {
+            slot_start: None,
+            slot_end: None,
+            epoch: Some(max_valid_epoch),
+        }
+        .to_slot_range()
+        .expect("largest non-overflowing epoch must succeed");
+        assert_eq!(end - start, SLOTS_PER_EPOCH);
+    }
+
+    #[tokio::test]
+    async fn replayed_entries_for_the_same_slot_are_deduplicated() {
+        use std::collections::HashMap as StdHashMap;
+
+        use shipstern_core::{BlockPrefilter, Prefilter};
+        use solana_hash::Hash;
+
+        let mut prefilters = StdHashMap::new();
+        prefilters.insert("block-with-entries".to_string(), Prefilter {
+            block: Some(BlockPrefilter {
+                include_entries: true,
+                ..BlockPrefilter::default()
+            }),
+            ..Prefilter::default()
+        });
+        let (updates_tx, mut updates_rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(updates_tx, None, Filters::new(prefilters));
+
+        let make_entry = |entry_index: usize, tag: u8| EntryData {
+            slot: 42,
+            entry_index,
+            transaction_indexes: entry_index..(entry_index + 1),
+            num_hashes: 100 + entry_index as u64,
+            hash: Hash::new_from_array([tag; 32]),
+        };
+
+        // First attempt delivers entries 0 and 1 before retrying the slot.
+        handler.process_entry(make_entry(0, 1)).await.unwrap();
+        handler.process_entry(make_entry(1, 2)).await.unwrap();
+
+        // Retry replays 0 and 1, then finishes with 2.
+        handler.process_entry(make_entry(0, 10)).await.unwrap();
+        handler.process_entry(make_entry(1, 11)).await.unwrap();
+        handler.process_entry(make_entry(2, 12)).await.unwrap();
+
+        handler.process_block(sample_block()).await.unwrap();
+
+        let update = updates_rx.recv().await.expect("block update").expect("ok");
+        let Some(UpdateOneof::Block(block)) = update.update_oneof else {
+            panic!("expected Block variant");
+        };
+
+        assert_eq!(block.entries.len(), 3);
+        assert_eq!(
+            block.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(block.entries[0].hash, vec![10u8; 32]);
+        assert_eq!(block.entries[1].hash, vec![11u8; 32]);
+        assert_eq!(block.entries[2].hash, vec![12u8; 32]);
+        assert!(handler.entry_buffer.lock().unwrap().is_empty());
+    }
+
+    fn sample_transaction(
+        signature_bytes: [u8; 64],
+        is_vote: bool,
+        failed: bool,
+        static_keys: Vec<solana_pubkey::Pubkey>,
+        loaded_writable: Vec<solana_pubkey::Pubkey>,
+        loaded_readonly: Vec<solana_pubkey::Pubkey>,
+    ) -> TransactionData {
+        use solana_hash::Hash;
+        use solana_message::{
+            v0::{self, LoadedAddresses},
+            MessageHeader, VersionedMessage,
+        };
+        use solana_signature::Signature;
+        use solana_transaction::{versioned::VersionedTransaction, TransactionError};
+        use solana_transaction_status::TransactionStatusMeta;
+
+        let signature = Signature::from(signature_bytes);
+        TransactionData {
+            slot: 42,
+            transaction_slot_index: 0,
+            signature,
+            message_hash: Hash::default(),
+            is_vote,
+            transaction_status_meta: TransactionStatusMeta {
+                status: if failed {
+                    Err(TransactionError::AccountNotFound)
+                } else {
+                    Ok(())
+                },
+                loaded_addresses: LoadedAddresses {
+                    writable: loaded_writable,
+                    readonly: loaded_readonly,
+                },
+                ..Default::default()
+            },
+            transaction: VersionedTransaction {
+                signatures: vec![signature],
+                message: VersionedMessage::V0(v0::Message {
+                    header: MessageHeader {
+                        num_required_signatures: 1,
+                        num_readonly_signed_accounts: 0,
+                        num_readonly_unsigned_accounts: 0,
+                    },
+                    account_keys: static_keys,
+                    recent_blockhash: Hash::default(),
+                    instructions: vec![],
+                    address_table_lookups: vec![],
+                }),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_prefilter_enforces_failed_flag() {
+        use std::collections::HashMap as StdHashMap;
+
+        use shipstern_core::Prefilter;
+
+        let mut prefilters = StdHashMap::new();
+        prefilters.insert("ok-only".to_string(), Prefilter {
+            transaction: Some(TransactionPrefilter {
+                failed: Some(false),
+                ..TransactionPrefilter::default()
+            }),
+            ..Prefilter::default()
+        });
+        prefilters.insert("failed-only".to_string(), Prefilter {
+            transaction: Some(TransactionPrefilter {
+                failed: Some(true),
+                ..TransactionPrefilter::default()
+            }),
+            ..Prefilter::default()
+        });
+        prefilters.insert("any-status".to_string(), Prefilter {
+            transaction: Some(TransactionPrefilter {
+                failed: None,
+                ..TransactionPrefilter::default()
+            }),
+            ..Prefilter::default()
+        });
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(tx, None, Filters::new(prefilters));
+
+        let ok_tx = sample_transaction([1u8; 64], false, false, vec![], vec![], vec![]);
+        let err_tx = sample_transaction([2u8; 64], false, true, vec![], vec![], vec![]);
+
+        handler.process_transaction(ok_tx).await.unwrap();
+        let mut ok_filters = rx.recv().await.unwrap().unwrap().filters;
+        ok_filters.sort();
+        assert_eq!(ok_filters, vec!["any-status", "ok-only"]);
+
+        handler.process_transaction(err_tx.clone()).await.unwrap();
+        let mut err_filters = rx.recv().await.unwrap().unwrap().filters;
+        err_filters.sort();
+        assert_eq!(err_filters, vec!["any-status", "failed-only"]);
+
+        // With only a default (`failed: Some(false)`) filter, a failed tx is dropped completely.
+        let (tx_only_ok, mut rx_only_ok) = mpsc::channel(4);
+        let ok_handler = ShipsternStreamHandler::new(
+            tx_only_ok,
+            None,
+            filters_with("default-ok", Prefilter {
+                transaction: Some(TransactionPrefilter::default()),
+                ..Prefilter::default()
+            }),
+        );
+        ok_handler.process_transaction(err_tx).await.unwrap();
+        assert!(
+            rx_only_ok.try_recv().is_err(),
+            "failed tx must not be emitted when only failed=Some(false) filters are active"
+        );
+    }
+
+    #[tokio::test]
+    async fn transaction_prefilter_enforces_vote_signature_and_account_sets() {
+        use std::collections::HashSet;
+
+        use shipstern_core::{CuckooAccounts, Prefilter};
+        use solana_pubkey::Pubkey as SolanaPubkey;
+
+        let static_key = SolanaPubkey::new_from_array([1u8; 32]);
+        let loaded_writable = SolanaPubkey::new_from_array([2u8; 32]);
+        let loaded_readonly = SolanaPubkey::new_from_array([3u8; 32]);
+        let absent_key = SolanaPubkey::new_from_array([4u8; 32]);
+
+        let to_core = |k: SolanaPubkey| Pubkey::new(k.to_bytes());
+
+        // Leading zero bytes exercise canonical base58 decoding.
+        let mut sig_bytes = [7u8; 64];
+        sig_bytes[0] = 0;
+        sig_bytes[1] = 0;
+        let matching_sig = shipstern_core::bs58::encode(&sig_bytes).into_string();
+        let other_sig = shipstern_core::bs58::encode([8u8; 64]).into_string();
+
+        let non_vote_tx = sample_transaction(
+            sig_bytes,
+            false,
+            false,
+            vec![static_key],
+            vec![loaded_writable],
+            vec![loaded_readonly],
+        );
+        let vote_tx = sample_transaction(
+            sig_bytes,
+            true,
+            false,
+            vec![static_key],
+            vec![loaded_writable],
+            vec![loaded_readonly],
+        );
+
+        // Vote filter
+        let no_votes = TransactionPrefilter {
+            vote: Some(false),
+            ..TransactionPrefilter::default()
+        };
+        assert!(transaction_matches(&no_votes, &non_vote_tx));
+        assert!(!transaction_matches(&no_votes, &vote_tx));
+
+        let only_votes = TransactionPrefilter {
+            vote: Some(true),
+            ..TransactionPrefilter::default()
+        };
+        assert!(!transaction_matches(&only_votes, &non_vote_tx));
+        assert!(transaction_matches(&only_votes, &vote_tx));
+
+        // Signature filter
+        let sig_match = TransactionPrefilter {
+            signature: Some(matching_sig),
+            ..TransactionPrefilter::default()
+        };
+        assert!(transaction_matches(&sig_match, &non_vote_tx));
+        for bad_sig in [
+            other_sig,
+            "not-valid-base58-0OIl".to_string(),
+            shipstern_core::bs58::encode([1u8; 32]).into_string(),
+        ] {
+            let filter = TransactionPrefilter {
+                signature: Some(bad_sig),
+                ..TransactionPrefilter::default()
+            };
+            assert!(!transaction_matches(&filter, &non_vote_tx));
+        }
+
+        // accounts_include hits static, loaded writable, and loaded readonly keys
+        for present in [static_key, loaded_writable, loaded_readonly] {
+            let filter = TransactionPrefilter {
+                accounts_include: HashSet::from([to_core(present)]),
+                ..TransactionPrefilter::default()
+            };
+            assert!(transaction_matches(&filter, &non_vote_tx));
+        }
+        let include_miss = TransactionPrefilter {
+            accounts_include: HashSet::from([to_core(absent_key)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(!transaction_matches(&include_miss, &non_vote_tx));
+
+        // cuckoo_accounts_include matches loaded keys and unions with accounts_include
+        let cuckoo_hit = TransactionPrefilter {
+            accounts_include: HashSet::from([to_core(absent_key)]),
+            cuckoo_accounts_include: CuckooAccounts::from_iter([to_core(loaded_writable)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(transaction_matches(&cuckoo_hit, &non_vote_tx));
+
+        let cuckoo_miss = TransactionPrefilter {
+            cuckoo_accounts_include: CuckooAccounts::from_iter([to_core(absent_key)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(!transaction_matches(&cuckoo_miss, &non_vote_tx));
+
+        // accounts_required requires every key across static + loaded sets
+        let required_hit = TransactionPrefilter {
+            accounts_required: HashSet::from([to_core(static_key), to_core(loaded_readonly)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(transaction_matches(&required_hit, &non_vote_tx));
+
+        let required_miss = TransactionPrefilter {
+            accounts_required: HashSet::from([to_core(static_key), to_core(absent_key)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(!transaction_matches(&required_miss, &non_vote_tx));
+
+        // accounts_exclude rejects even when accounts_include matches
+        for excluded in [static_key, loaded_writable, loaded_readonly] {
+            let filter = TransactionPrefilter {
+                accounts_include: HashSet::from([to_core(static_key)]),
+                accounts_exclude: HashSet::from([to_core(excluded)]),
+                ..TransactionPrefilter::default()
+            };
+            assert!(!transaction_matches(&filter, &non_vote_tx));
+        }
+        let exclude_absent = TransactionPrefilter {
+            accounts_include: HashSet::from([to_core(static_key)]),
+            accounts_exclude: HashSet::from([to_core(absent_key)]),
+            ..TransactionPrefilter::default()
+        };
+        assert!(transaction_matches(&exclude_absent, &non_vote_tx));
+
+        // End-to-end through process_transaction: only matching filter IDs are emitted
+        let (tx, mut rx) = mpsc::channel(4);
+        let handler = ShipsternStreamHandler::new(
+            tx,
+            None,
+            filters_with("loaded-readonly-hit", Prefilter {
+                transaction: Some(TransactionPrefilter {
+                    accounts_include: HashSet::from([to_core(loaded_readonly)]),
+                    ..TransactionPrefilter::default()
+                }),
+                ..Prefilter::default()
+            }),
+        );
+        handler.process_transaction(non_vote_tx).await.unwrap();
+        let update = rx.recv().await.unwrap().unwrap();
+        assert_eq!(update.filters, vec!["loaded-readonly-hit".to_string()]);
+    }
+
+    #[test]
+    fn firehose_callbacks_are_enabled_only_for_active_consumers() {
+        use shipstern_core::{BlockMetaPrefilter, Prefilter};
+
+        let (tx, _rx) = mpsc::channel(1);
+        let empty = ShipsternStreamHandler::new(tx.clone(), None, Filters::new(HashMap::new()));
+        assert!(!empty.wants_blocks());
+        assert!(!empty.wants_transactions());
+
+        let (skipped_tx, _skipped_rx) = mpsc::channel(1);
+        let skipped_only =
+            ShipsternStreamHandler::new(tx.clone(), Some(skipped_tx), Filters::new(HashMap::new()));
+        assert!(skipped_only.wants_blocks());
+        assert!(!skipped_only.wants_transactions());
+
+        let tx_only = ShipsternStreamHandler::new(
+            tx.clone(),
+            None,
+            filters_with("tx", Prefilter {
+                transaction: Some(TransactionPrefilter::default()),
+                ..Prefilter::default()
+            }),
+        );
+        assert!(!tx_only.wants_blocks());
+        assert!(tx_only.wants_transactions());
+
+        let block_meta_only = ShipsternStreamHandler::new(
+            tx,
+            None,
+            filters_with("meta", Prefilter {
+                block_meta: Some(BlockMetaPrefilter {}),
+                ..Prefilter::default()
+            }),
+        );
+        assert!(block_meta_only.wants_blocks());
+        assert!(!block_meta_only.wants_transactions());
+    }
+
+    #[tokio::test]
+    async fn blocked_sends_abort_promptly_on_shutdown() {
+        use std::time::Duration;
+
+        use shipstern_core::{BlockMetaPrefilter, Prefilter};
+
+        // 1. Main updates channel full while receiver is still alive.
+        let (updates_tx, _updates_rx) = mpsc::channel(1);
+        updates_tx
+            .send(Ok(SubscribeUpdate::default()))
+            .await
+            .expect("fill updates channel");
+
+        let handler = Arc::new(ShipsternStreamHandler::new(
+            updates_tx,
+            None,
+            filters_with("meta", Prefilter {
+                block_meta: Some(BlockMetaPrefilter {}),
+                ..Prefilter::default()
+            }),
+        ));
+
+        let send_task = {
+            let handler = Arc::clone(&handler);
+            tokio::spawn(async move { handler.process_block(sample_block()).await })
+        };
+        tokio::task::yield_now().await;
+        handler.signal_shutdown();
+
+        let res = tokio::time::timeout(Duration::from_secs(1), send_task)
+            .await
+            .expect("blocked updates send must not deadlock on shutdown")
+            .expect("task should not panic");
+        assert!(
+            res.is_err(),
+            "aborted updates send must return an error to stop firehose"
+        );
+
+        // 2. Side channel full while receiver is still alive.
+        let (updates_tx, _updates_rx) = mpsc::channel(1);
+        let (skipped_tx, _skipped_rx) = mpsc::channel(1);
+        skipped_tx
+            .send(PossibleLeaderSkippedEvent { slot: 1 })
+            .await
+            .expect("fill skipped_slots channel");
+
+        let side_handler = Arc::new(ShipsternStreamHandler::new(
+            updates_tx,
+            Some(skipped_tx),
+            Filters::new(HashMap::new()),
+        ));
+
+        let side_task = {
+            let handler = Arc::clone(&side_handler);
+            tokio::spawn(async move {
+                handler
+                    .process_block(BlockData::PossibleLeaderSkipped { slot: 2 })
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        side_handler.signal_shutdown();
+
+        let side_res = tokio::time::timeout(Duration::from_secs(1), side_task)
+            .await
+            .expect("blocked skipped_slots send must not deadlock on shutdown")
+            .expect("task should not panic");
+        assert!(
+            side_res.is_err(),
+            "aborted side-channel send must return an error to stop firehose"
+        );
+        assert!(
+            !side_handler.side_channel_closed.load(Ordering::Relaxed),
+            "shutdown must not misclassify a full side channel as closed"
         );
     }
 
@@ -2728,10 +3478,9 @@ mod convert {
     };
 
     /// Convert buffered firehose entries into the proto shape carried on
-    /// `SubscribeUpdateBlock.entries`. Caller is responsible for ordering;
-    /// upstream emits entries in `entry_index` order on a single thread per
-    /// slot, so the buffered `Vec` is already sorted.
-    pub fn entries(buffered: Vec<EntryData>) -> Vec<SubscribeUpdateEntry> {
+    /// `SubscribeUpdateBlock.entries`. Callers pass entries ordered by
+    /// `entry_index` (e.g. from the per-slot `BTreeMap`).
+    pub fn entries(buffered: impl IntoIterator<Item = EntryData>) -> Vec<SubscribeUpdateEntry> {
         buffered
             .into_iter()
             .map(|e| SubscribeUpdateEntry {
