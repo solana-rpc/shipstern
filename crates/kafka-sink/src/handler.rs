@@ -175,6 +175,8 @@ impl shipstern::Handler<AccountUpdate, AccountUpdate> for BufferingHandler {
 
         let (record, had_error) = self.parsers.parse_account(slot, update).await;
         if let Some(record) = record {
+            let is_decoded = record.is_decoded;
+
             let info = update
                 .account
                 .as_ref()
@@ -212,6 +214,18 @@ impl shipstern::Handler<AccountUpdate, AccountUpdate> for BufferingHandler {
                 tracing::error!(slot, "Failed to send account parsed record");
 
                 self.cancelable_send(Err(e));
+            }
+
+            // Fallback account records are still filtered/error outcomes.
+            // Count them so slot stats reflect decode quality.
+            if !is_decoded {
+                let kind = if had_error {
+                    ParseStatsKind::AccountError
+                } else {
+                    ParseStatsKind::AccountFiltered
+                };
+
+                self.cancelable_send(self.handle.send_parse_stats(slot, bank_id, kind).await);
             }
         } else {
             let kind = if had_error {
@@ -279,5 +293,121 @@ impl shipstern::Handler<AccountUpdate, AccountUpdate> for PassthroughAccountHand
             self.cancel.cancel();
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "experimental-account-parser"))]
+mod tests {
+    use std::borrow::Cow;
+
+    use prost::Message;
+    use shipstern::Handler;
+    use shipstern_block_coordinator::{CoordinatorHandle, CoordinatorMessage, ParseStatsKind};
+    use shipstern_core::{
+        AccountUpdate, AccountUpdateInfo, ParseError, ParseResult, Parser, Prefilter,
+        ProgramParser, Pubkey,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    use super::BufferingHandler;
+    use crate::sink::KafkaSinkBuilder;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct DummyAccountMsg {
+        #[prost(uint64, tag = "1")]
+        value: u64,
+    }
+
+    #[derive(Clone)]
+    struct FailingAccountParser {
+        program_id: Pubkey,
+    }
+
+    impl Parser for FailingAccountParser {
+        type Input = AccountUpdate;
+        type Output = DummyAccountMsg;
+
+        fn id(&self) -> Cow<'static, str> { "failing-account-parser".into() }
+
+        fn prefilter(&self) -> Prefilter { Prefilter::default() }
+
+        async fn parse(&self, _value: &Self::Input) -> ParseResult<Self::Output> {
+            Err(ParseError::from(std::io::Error::other("decode failed")))
+        }
+    }
+
+    impl ProgramParser for FailingAccountParser {
+        fn program_id(&self) -> Pubkey { self.program_id }
+    }
+
+    #[tokio::test]
+    async fn account_fallback_record_emits_account_error_parse_stat() {
+        let owner = Pubkey::new([1; 32]);
+        let sink = KafkaSinkBuilder::new()
+            .account_parser_with_fallback(
+                FailingAccountParser { program_id: owner },
+                "test",
+                "test.accounts",
+                "failed.test.accounts",
+            )
+            .build();
+
+        let (tx, mut rx) = mpsc::channel(8);
+        let handler =
+            BufferingHandler::new(sink, CoordinatorHandle::new(tx), CancellationToken::new());
+
+        let update = AccountUpdate {
+            slot: 42,
+            bank_id: Some(7),
+            is_startup: false,
+            account: Some(AccountUpdateInfo {
+                txn_signature: None,
+                write_version: 3,
+                pubkey: vec![2; 32],
+                data: vec![1, 2, 3],
+                executable: false,
+                lamports: 100,
+                owner: owner.0.to_vec(),
+                rent_epoch: 0,
+            }),
+        };
+
+        handler
+            .handle(&update, &update)
+            .await
+            .expect("handler should succeed");
+
+        let first = rx.try_recv().expect("expected AccountParsed message");
+        match first {
+            CoordinatorMessage::AccountParsed {
+                slot,
+                bank_id,
+                record,
+                ..
+            } => {
+                assert_eq!(slot, 42);
+                assert_eq!(bank_id, 7);
+                assert_eq!(record.topic, "failed.test.accounts");
+                assert!(!record.is_decoded);
+            },
+            _ => panic!("expected CoordinatorMessage::AccountParsed"),
+        }
+
+        let second = rx.try_recv().expect("expected ParseStats message");
+        match second {
+            CoordinatorMessage::ParseStats {
+                slot,
+                bank_id,
+                kind,
+            } => {
+                assert_eq!(slot, 42);
+                assert_eq!(bank_id, 7);
+                assert!(matches!(kind, ParseStatsKind::AccountError));
+            },
+            _ => panic!("expected CoordinatorMessage::ParseStats::AccountError"),
+        }
+
+        assert!(rx.try_recv().is_err(), "no extra coordinator messages");
     }
 }

@@ -294,9 +294,31 @@ impl KafkaSinkBuilder {
     }
 
     pub fn build(self) -> KafkaSink {
+        let mut instruction_parsers_by_program: HashMap<
+            Pubkey,
+            Vec<Arc<dyn DynInstructionParser>>,
+        > = HashMap::new();
+        for parser in &self.instruction_parsers {
+            instruction_parsers_by_program
+                .entry(parser.program_id())
+                .or_default()
+                .push(Arc::clone(parser));
+        }
+
+        let mut account_parsers_by_program: HashMap<Pubkey, Vec<Arc<dyn DynAccountParser>>> =
+            HashMap::new();
+        for parser in &self.account_parsers {
+            account_parsers_by_program
+                .entry(parser.program_id())
+                .or_default()
+                .push(Arc::clone(parser));
+        }
+
         KafkaSink {
             instruction_parsers: self.instruction_parsers,
+            instruction_parsers_by_program,
             account_parsers: self.account_parsers,
+            account_parsers_by_program,
             schema_ids: HashMap::new(),
         }
     }
@@ -311,7 +333,9 @@ impl KafkaSinkBuilder {
 #[derive(Clone, Default)]
 pub struct KafkaSink {
     instruction_parsers: Vec<Arc<dyn DynInstructionParser>>,
+    instruction_parsers_by_program: HashMap<Pubkey, Vec<Arc<dyn DynInstructionParser>>>,
     account_parsers: Vec<Arc<dyn DynAccountParser>>,
+    account_parsers_by_program: HashMap<Pubkey, Vec<Arc<dyn DynAccountParser>>>,
     /// Map of topic -> schema info for encoding with Confluent wire format.
     schema_ids: HashMap<String, RegisteredSchema>,
 }
@@ -387,7 +411,12 @@ impl KafkaSink {
         path: &Path,
         ix: &InstructionUpdate,
     ) -> (Option<PreparedRecord>, bool) {
+        let Some(parsers) = self.instruction_parsers_by_program.get(&ix.program) else {
+            return (None, false);
+        };
+
         let mut had_error = false;
+        let mut first_fallback: Option<(&str, String)> = None;
         let context = InstructionRecordContext {
             slot,
             tx_index,
@@ -396,12 +425,7 @@ impl KafkaSink {
             path,
         };
 
-        for parser in &self.instruction_parsers {
-            // Only dispatch to parsers for this instruction's program.
-            if ix.program != parser.program_id() {
-                continue;
-            }
-
+        for parser in parsers {
             match parser.try_parse(ix).await {
                 ParseOutcome::Parsed(parsed) => {
                     let record =
@@ -415,15 +439,21 @@ impl KafkaSink {
                 ParseOutcome::Error(e) => {
                     had_error = true;
 
-                    if let Some(fallback) = parser.fallback_topic() {
-                        let record =
-                            self.prepare_fallback_instruction_record(&context, ix, fallback, &e);
-
-                        return (Some(record), true);
+                    if first_fallback.is_none()
+                        && let Some(fallback) = parser.fallback_topic()
+                    {
+                        first_fallback = Some((fallback, e));
                     }
                 },
             }
         }
+
+        if let Some((fallback, error)) = first_fallback {
+            let record = self.prepare_fallback_instruction_record(&context, ix, fallback, &error);
+
+            return (Some(record), true);
+        }
+
         (None, had_error)
     }
 
@@ -586,24 +616,31 @@ impl KafkaSink {
         slot: u64,
         acct: &AccountUpdate,
     ) -> (Option<PreparedRecord>, bool) {
-        let inner = match acct.account.as_ref() {
-            Some(inner) => inner,
-            None => return (None, false),
+        let Some(inner) = acct.account.as_ref() else {
+            return (None, false);
         };
 
-        let pubkey_str = bs58::encode(&inner.pubkey).into_string();
-        let owner_str = bs58::encode(&inner.owner).into_string();
+        let Ok(owner_bytes): Result<[u8; 32], _> = inner.owner.as_slice().try_into() else {
+            return (None, false);
+        };
+
+        let Some(parsers) = self
+            .account_parsers_by_program
+            .get(&Pubkey::new(owner_bytes))
+        else {
+            return (None, false);
+        };
+
         let write_version = inner.write_version;
-
         let mut had_error = false;
+        let mut first_fallback: Option<(&str, String)> = None;
 
-        for parser in &self.account_parsers {
-            if parser.program_id().0.as_slice() != inner.owner.as_slice() {
-                continue;
-            }
-
+        for parser in parsers {
             match parser.try_parse(acct).await {
                 ParseOutcome::Parsed(parsed) => {
+                    let pubkey_str = bs58::encode(&inner.pubkey).into_string();
+                    let owner_str = bs58::encode(&inner.owner).into_string();
+
                     return (
                         Some(self.prepare_decoded_account_record(
                             slot,
@@ -622,23 +659,33 @@ impl KafkaSink {
                 ParseOutcome::Error(e) => {
                     had_error = true;
 
-                    if let Some(fallback) = parser.fallback_topic() {
-                        return (
-                            Some(self.prepare_fallback_account_record(
-                                slot,
-                                &pubkey_str,
-                                write_version,
-                                &owner_str,
-                                &inner.data,
-                                fallback,
-                                &e,
-                            )),
-                            true,
-                        );
+                    if first_fallback.is_none()
+                        && let Some(fallback) = parser.fallback_topic()
+                    {
+                        first_fallback = Some((fallback, e));
                     }
                 },
             }
         }
+
+        if let Some((fallback, error)) = first_fallback {
+            let pubkey_str = bs58::encode(&inner.pubkey).into_string();
+            let owner_str = bs58::encode(&inner.owner).into_string();
+
+            return (
+                Some(self.prepare_fallback_account_record(
+                    slot,
+                    &pubkey_str,
+                    write_version,
+                    &owner_str,
+                    &inner.data,
+                    fallback,
+                    &error,
+                )),
+                true,
+            );
+        }
+
         (None, had_error)
     }
 
@@ -1255,5 +1302,165 @@ mod tests {
             "unrelated account must not count as a parse error"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn failing_instruction_parser_with_fallback_does_not_short_circuit_sibling_parser() {
+        let program_id: Pubkey = [1; 32].into();
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let sink = KafkaSinkBuilder::new()
+            .instruction_parser_with_fallback(
+                TestInstructionParser {
+                    program_id,
+                    outcome: TestInstructionOutcome::Error,
+                    calls: Arc::clone(&first_calls),
+                },
+                "first",
+                "first.instructions",
+                "failed.first.instructions",
+            )
+            .instruction_parser(
+                TestInstructionParser {
+                    program_id,
+                    outcome: TestInstructionOutcome::Parsed,
+                    calls: Arc::clone(&second_calls),
+                },
+                "second",
+                "second.instructions",
+            )
+            .build();
+
+        let ix = instruction_with_program(program_id);
+        let (record, had_error) =
+            futures::executor::block_on(sink.parse_instruction(100, 7, b"sig", &ix.path, &ix));
+
+        let record = record.expect("expected sibling parser decoded record");
+
+        assert_eq!(record.topic, "second.instructions");
+        assert!(record.is_decoded);
+        assert!(!had_error);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failing_instruction_parser_emits_fallback_after_sibling_filters() {
+        let program_id: Pubkey = [1; 32].into();
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let sink = KafkaSinkBuilder::new()
+            .instruction_parser_with_fallback(
+                TestInstructionParser {
+                    program_id,
+                    outcome: TestInstructionOutcome::Error,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+                "first",
+                "first.instructions",
+                "failed.first.instructions",
+            )
+            .instruction_parser(
+                TestInstructionParser {
+                    program_id,
+                    outcome: TestInstructionOutcome::Filtered,
+                    calls: Arc::clone(&second_calls),
+                },
+                "second",
+                "second.instructions",
+            )
+            .build();
+
+        let ix = instruction_with_program(program_id);
+        let (record, had_error) =
+            futures::executor::block_on(sink.parse_instruction(100, 7, b"sig", &ix.path, &ix));
+
+        let record = record.expect("expected first parser fallback record");
+
+        assert_eq!(record.topic, "failed.first.instructions");
+        assert!(!record.is_decoded);
+        assert!(had_error);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "experimental-account-parser")]
+    #[test]
+    fn failing_account_parser_with_fallback_does_not_short_circuit_sibling_parser() {
+        let program_id: Pubkey = [1; 32].into();
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let sink = KafkaSinkBuilder::new()
+            .account_parser_with_fallback(
+                TestAccountParser {
+                    program_id,
+                    outcome: TestAccountOutcome::Error,
+                    calls: Arc::clone(&first_calls),
+                },
+                "first",
+                "first.accounts",
+                "failed.first.accounts",
+            )
+            .account_parser(
+                TestAccountParser {
+                    program_id,
+                    outcome: TestAccountOutcome::Parsed,
+                    calls: Arc::clone(&second_calls),
+                },
+                "second",
+                "second.accounts",
+            )
+            .build();
+
+        let acct = account_with_owner(program_id);
+        let (record, had_error) = futures::executor::block_on(sink.parse_account(100, &acct));
+
+        let record = record.expect("expected sibling parser decoded account record");
+
+        assert_eq!(record.topic, "second.accounts");
+        assert!(record.is_decoded);
+        assert!(!had_error);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[cfg(feature = "experimental-account-parser")]
+    #[test]
+    fn failing_account_parser_emits_fallback_after_sibling_filters() {
+        let program_id: Pubkey = [1; 32].into();
+        let second_calls = Arc::new(AtomicUsize::new(0));
+
+        let sink = KafkaSinkBuilder::new()
+            .account_parser_with_fallback(
+                TestAccountParser {
+                    program_id,
+                    outcome: TestAccountOutcome::Error,
+                    calls: Arc::new(AtomicUsize::new(0)),
+                },
+                "first",
+                "first.accounts",
+                "failed.first.accounts",
+            )
+            .account_parser(
+                TestAccountParser {
+                    program_id,
+                    outcome: TestAccountOutcome::Filtered,
+                    calls: Arc::clone(&second_calls),
+                },
+                "second",
+                "second.accounts",
+            )
+            .build();
+
+        let acct = account_with_owner(program_id);
+        let (record, had_error) = futures::executor::block_on(sink.parse_account(100, &acct));
+
+        let record = record.expect("expected first parser fallback account record");
+
+        assert_eq!(record.topic, "failed.first.accounts");
+        assert!(!record.is_decoded);
+        assert!(had_error);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
     }
 }
