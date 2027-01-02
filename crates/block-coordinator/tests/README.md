@@ -47,6 +47,9 @@
 | `second_death_drops_the_held_repair_bank` | A second death of a slot, which block machine 0.11 does not report, still drops its held repair bank |
 | `record_after_a_second_death_does_not_block` | A record that arrives after an unreported second death does not bring its dead bank back |
 | `repeated_death_keeps_the_flushed_repair_bank` | A repeated death does not discard a repair bank that already committed and flushed |
+| `repeated_death_keeps_the_buffered_confirmed_repair_bank` | A repeated death does not discard a confirmed repair bank that still waits for a parsed transaction |
+| `finality_after_the_death_of_the_confirmed_bank_stops_coordinator` | A death that names the confirmed bank itself is not ignored, so its finality is a conflict |
+| `repeated_death_keeps_the_finality_of_the_repair_bank` | A repeated death between a repair bank's confirm and its finality does not hold back its accounts |
 | `repair_after_a_second_death_flushes_before_its_child` | Dropping banks after an unreported second death keeps the slot open, so a later repair flushes before its child |
 | `repair_block_meta_after_its_child_flushes_first` | A child of a dead slot waits for the repair's BlockMeta, even when it comes after the child's |
 | `short_replacement_of_a_forked_slot_flushes_before_its_child_at_startup` | At startup, a held replacement in a forked slot is frozen in the state, so its child waits for it |

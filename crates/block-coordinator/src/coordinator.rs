@@ -313,6 +313,21 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
             GeyserEventInfo::Slot(status) if matches!(status.status, SlotStatusKind::Dead)
         )
         .then(|| info.slot());
+        // Once the cluster committed a bank of the slot, the status is about another bank, unless it
+        // names the committed one. The block machine would discard every bank of the slot, and drop
+        // the committed bank's finality.
+        if let Some(slot) = dead_slot
+            && self.commitments.has_committed_bank(slot)
+            && !info
+                .bank_id()
+                .is_some_and(|bank_id| self.commitments.contains(BankKey::new(slot, bank_id)))
+        {
+            tracing::debug!(
+                slot,
+                "Dead status for a slot with a committed bank; dropping it"
+            );
+            return Ok(events);
+        }
         // A commitment reaches the block machine only through `forward_commitments`.
         let commitment = match &info {
             GeyserEventInfo::Slot(status) => match status.status {
@@ -534,15 +549,12 @@ impl<R: Send + 'static> BlockMachineCoordinator<R> {
         // still discards the slot's banks inside it, so discard them here too, or they stay pending.
         // Drop only the banks: marking the slot dead again would let a child flush past the next
         // repair before its BlockMeta. A bank with nothing buffered can still get a late record, so
-        // drop it too, unless it committed.
+        // drop it too.
         if let Some(slot) = dead_slot
             && !dead_slot_reported
         {
             let mut banks = self.state.banks_of(slot);
-            banks.extend(
-                self.seen_banks_of(slot)
-                    .filter(|&key| !self.commitments.contains(key)),
-            );
+            banks.extend(self.seen_banks_of(slot));
             let dropped: Vec<BankKey> = banks
                 .into_iter()
                 .filter(|key| !self.wrapper.sm.is_bank_trackable(key.bank_id))

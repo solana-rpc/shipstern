@@ -101,6 +101,13 @@ impl Commitments {
 
     pub fn contains(&self, key: BankKey) -> bool { self.levels.contains_key(&key) }
 
+    pub fn has_committed_bank(&self, slot: Slot) -> bool {
+        self.levels
+            .range(BankKey::slot_range(slot))
+            .next()
+            .is_some()
+    }
+
     /// How many banks above `frontier` the ledger tracks, and the oldest one's slot. A stream
     /// that commits or describes banks that never flush must still reach the pending-bank limit.
     /// An invalidated or losing bank is resolved, so it does not count. Neither does a commitment

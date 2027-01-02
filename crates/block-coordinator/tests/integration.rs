@@ -2278,28 +2278,32 @@ async fn record_after_a_second_death_does_not_block() {
     harness.expect_flush(101).await.parent(99).empty();
 }
 
+/// Slot 100 dies, and repair bank 11, with `tx_count` transactions, freezes and confirms.
+async fn confirm_repair_bank_of_slot_100(harness: &TestHarness, tx_count: u64) {
+    send_to_bank(
+        harness,
+        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
+        10,
+    )
+    .await;
+    send_dead_without_bank_id(harness, 100).await;
+    for update in [
+        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
+        make_entry_update(100, 0, tx_count),
+        make_block_meta_update(100, 99, tx_count, &block_hash(100)),
+        make_slot_update(100, 99, SlotStatus::SlotConfirmed),
+    ] {
+        send_to_bank(harness, update, 11).await;
+    }
+}
+
 /// Slot 100 dies, and repair bank 11 confirms and flushes. A repeated dead status must not
 /// discard bank 11, or its finality would stop the coordinator.
 #[tokio::test]
 async fn repeated_death_keeps_the_flushed_repair_bank() {
     let mut harness = TestHarness::spawn();
     flush_slot_99(&mut harness).await;
-
-    send_to_bank(
-        &harness,
-        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
-        10,
-    )
-    .await;
-    send_dead_without_bank_id(&harness, 100).await;
-    for update in [
-        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
-        make_entry_update(100, 0, 0),
-        make_block_meta_update(100, 99, 0, &block_hash(100)),
-        make_slot_update(100, 99, SlotStatus::SlotConfirmed),
-    ] {
-        send_to_bank(&harness, update, 11).await;
-    }
+    confirm_repair_bank_of_slot_100(&harness, 0).await;
     harness.expect_flush(100).await.empty();
     harness.expect_account_flush(99).await;
     harness.expect_account_flush(100).await;
@@ -2313,6 +2317,69 @@ async fn repeated_death_keeps_the_flushed_repair_bank() {
     .await;
     harness.slot(101).parent(100).empty().await.confirm().await;
     harness.expect_flush(101).await.parent(100).empty();
+}
+
+/// Confirmed repair bank 11 still waits for a parsed transaction when the dead status repeats.
+/// The repeat must not discard it.
+#[tokio::test]
+async fn repeated_death_keeps_the_buffered_confirmed_repair_bank() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 1).await;
+    send_dead_without_bank_id(&harness, 100).await;
+    harness.expect_no_flush().await;
+
+    harness
+        .parsed_tx
+        .send(CoordinatorMessage::TransactionParsed {
+            slot: 100,
+            bank_id: 11,
+        })
+        .await
+        .unwrap();
+    harness.expect_flush(100).await;
+}
+
+/// The cluster cannot commit a dead bank. A death that names the confirmed bank itself is not
+/// ignored, so the bank's finality is a conflict.
+#[tokio::test]
+async fn finality_after_the_death_of_the_confirmed_bank_stops_coordinator() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 1).await;
+    for status in [SlotStatus::SlotDead, SlotStatus::SlotFinalized] {
+        send_to_bank(&harness, make_slot_update(100, 99, status), 11).await;
+    }
+
+    assert!(matches!(
+        harness.expect_stopped().await,
+        CoordinatorError::ConflictingBlockIdentity {
+            slot: 100,
+            bank_id: 11
+        }
+    ));
+}
+
+/// Accounts commit at finalized. A dead status that repeats between the confirm and the finality
+/// of repair bank 11 must not make the block machine drop that finality.
+#[tokio::test]
+async fn repeated_death_keeps_the_finality_of_the_repair_bank() {
+    let mut harness = TestHarness::spawn_with_options(true, AccountCommitAt::Finalized);
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 0).await;
+    harness.expect_flush(100).await.empty();
+
+    send_dead_without_bank_id(&harness, 100).await;
+    for (slot, bank_id) in [(99, 99), (100, 11)] {
+        send_to_bank(
+            &harness,
+            make_slot_update(slot, slot - 1, SlotStatus::SlotFinalized),
+            bank_id,
+        )
+        .await;
+    }
+    harness.expect_account_flush(99).await;
+    harness.expect_account_flush(100).await;
 }
 
 /// After the second death, repair bank 13 confirms before its BlockMeta and its child confirms
