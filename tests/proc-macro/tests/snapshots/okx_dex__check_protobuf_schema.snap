@@ -526,9 +526,14 @@ message SwapAccounts {
   repeated PublicKey remaining_accounts = 6;
 }
     
+message IxSwapArgs {
+  SwapArgs data = 1;
+  uint64 order_id = 2;
+}
+    
 message Swap {
   SwapAccounts accounts = 1;
-  SwapArgs args = 2;
+  IxSwapArgs args = 2;
 }
     
 message SwapTobV3Accounts {
