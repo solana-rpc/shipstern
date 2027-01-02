@@ -2199,18 +2199,23 @@ async fn late_entry_of_a_repair_bank_flushes_before_its_child() {
     harness.expect_flush(101).await.empty();
 }
 
+async fn send_dead_without_bank_id(harness: &TestHarness, slot: u64) {
+    let mut update = make_slot_update(slot, slot - 1, SlotStatus::SlotDead);
+    if let Some(UpdateOneof::Slot(status)) = update.update_oneof.as_mut() {
+        status.bank_id = None;
+    }
+    harness
+        .input_tx
+        .send(CoordinatorInput::GeyserUpdate(Box::new(update)))
+        .await
+        .unwrap();
+}
+
 ///
 /// Slot 100 dies, repair bank 11 freezes short of its tick, then the slot dies again during
 /// replay bank 12. Block machine 0.11 reports only the first death.
 ///
 async fn kill_slot_100_twice(harness: &TestHarness) {
-    let dead = || {
-        let mut update = make_slot_update(100, 99, SlotStatus::SlotDead);
-        if let Some(UpdateOneof::Slot(status)) = update.update_oneof.as_mut() {
-            status.bank_id = None;
-        }
-        update
-    };
     let mut block_meta = make_block_meta_update(100, 99, 0, &block_hash(100));
     if let Some(UpdateOneof::BlockMeta(meta)) = block_meta.update_oneof.as_mut() {
         meta.entries_count = 2;
@@ -2221,7 +2226,7 @@ async fn kill_slot_100_twice(harness: &TestHarness) {
         10,
     )
     .await;
-    send_to_bank(harness, dead(), 10).await;
+    send_dead_without_bank_id(harness, 100).await;
     for update in [
         make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
         make_entry_update(100, 0, 0),
@@ -2235,11 +2240,7 @@ async fn kill_slot_100_twice(harness: &TestHarness) {
         12,
     )
     .await;
-    harness
-        .input_tx
-        .send(CoordinatorInput::GeyserUpdate(Box::new(dead())))
-        .await
-        .unwrap();
+    send_dead_without_bank_id(harness, 100).await;
 }
 
 /// The coordinator drops the held repair bank 11 itself, so a successor that skips slot 100
@@ -2252,6 +2253,133 @@ async fn second_death_drops_the_held_repair_bank() {
 
     harness.slot(101).parent(99).empty().await.confirm().await;
     harness.expect_flush(101).await.parent(99).empty();
+}
+
+/// Replay bank 12 has no record when slot 100 dies the second time. Its record comes after, and
+/// must not hold back a successor that skips slot 100.
+#[tokio::test]
+async fn record_after_a_second_death_does_not_block() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    kill_slot_100_twice(&harness).await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    harness
+        .parsed_tx
+        .send(CoordinatorMessage::InstructionParsed {
+            slot: 100,
+            bank_id: 12,
+            key: InstructionRecordSortKey::new(0, vec![0]),
+            record: "dead".to_string(),
+        })
+        .await
+        .unwrap();
+    harness.slot(101).parent(99).empty().await.confirm().await;
+    harness.expect_flush(101).await.parent(99).empty();
+}
+
+/// Slot 100 dies, and repair bank 11, with `tx_count` transactions, freezes and confirms.
+async fn confirm_repair_bank_of_slot_100(harness: &TestHarness, tx_count: u64) {
+    send_to_bank(
+        harness,
+        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
+        10,
+    )
+    .await;
+    send_dead_without_bank_id(harness, 100).await;
+    for update in [
+        make_slot_update(100, 99, SlotStatus::SlotCreatedBank),
+        make_entry_update(100, 0, tx_count),
+        make_block_meta_update(100, 99, tx_count, &block_hash(100)),
+        make_slot_update(100, 99, SlotStatus::SlotConfirmed),
+    ] {
+        send_to_bank(harness, update, 11).await;
+    }
+}
+
+/// Slot 100 dies, and repair bank 11 confirms and flushes. A repeated dead status must not
+/// discard bank 11, or its finality would stop the coordinator.
+#[tokio::test]
+async fn repeated_death_keeps_the_flushed_repair_bank() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 0).await;
+    harness.expect_flush(100).await.empty();
+    harness.expect_account_flush(99).await;
+    harness.expect_account_flush(100).await;
+
+    send_dead_without_bank_id(&harness, 100).await;
+    send_to_bank(
+        &harness,
+        make_slot_update(100, 99, SlotStatus::SlotFinalized),
+        11,
+    )
+    .await;
+    harness.slot(101).parent(100).empty().await.confirm().await;
+    harness.expect_flush(101).await.parent(100).empty();
+}
+
+/// Confirmed repair bank 11 still waits for a parsed transaction when the dead status repeats.
+/// The repeat must not discard it.
+#[tokio::test]
+async fn repeated_death_keeps_the_buffered_confirmed_repair_bank() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 1).await;
+    send_dead_without_bank_id(&harness, 100).await;
+    harness.expect_no_flush().await;
+
+    harness
+        .parsed_tx
+        .send(CoordinatorMessage::TransactionParsed {
+            slot: 100,
+            bank_id: 11,
+        })
+        .await
+        .unwrap();
+    harness.expect_flush(100).await;
+}
+
+/// The cluster cannot commit a dead bank. A death that names the confirmed bank itself is not
+/// ignored, so the bank's finality is a conflict.
+#[tokio::test]
+async fn finality_after_the_death_of_the_confirmed_bank_stops_coordinator() {
+    let mut harness = TestHarness::spawn();
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 1).await;
+    for status in [SlotStatus::SlotDead, SlotStatus::SlotFinalized] {
+        send_to_bank(&harness, make_slot_update(100, 99, status), 11).await;
+    }
+
+    assert!(matches!(
+        harness.expect_stopped().await,
+        CoordinatorError::ConflictingBlockIdentity {
+            slot: 100,
+            bank_id: 11
+        }
+    ));
+}
+
+/// Accounts commit at finalized. A dead status that repeats between the confirm and the finality
+/// of repair bank 11 must not make the block machine drop that finality.
+#[tokio::test]
+async fn repeated_death_keeps_the_finality_of_the_repair_bank() {
+    let mut harness = TestHarness::spawn_with_options(true, AccountCommitAt::Finalized);
+    flush_slot_99(&mut harness).await;
+    confirm_repair_bank_of_slot_100(&harness, 0).await;
+    harness.expect_flush(100).await.empty();
+
+    send_dead_without_bank_id(&harness, 100).await;
+    for (slot, bank_id) in [(99, 99), (100, 11)] {
+        send_to_bank(
+            &harness,
+            make_slot_update(slot, slot - 1, SlotStatus::SlotFinalized),
+            bank_id,
+        )
+        .await;
+    }
+    harness.expect_account_flush(99).await;
+    harness.expect_account_flush(100).await;
 }
 
 /// After the second death, repair bank 13 confirms before its BlockMeta and its child confirms
@@ -2474,6 +2602,31 @@ async fn commitments_that_never_flush_stop_coordinator() {
         tokio::task::yield_now().await;
     }
     assert_stopped_behind(harness.expect_stopped().await, 100);
+}
+
+/// Accounts commit at finalized, 32 slots behind, and the stream starts at slot 100. The slots
+/// before it finalize while its own first slots wait. The stream never shows their blocks, so
+/// they do not count toward the pending-bank limit, which has room for the finality lag.
+#[tokio::test]
+async fn commitments_from_before_the_stream_do_not_count_toward_the_pending_limit() {
+    const FINALITY_LAG: u64 = 32;
+    let mut harness = TestHarness::spawn_with_limit(true, AccountCommitAt::Finalized, 40);
+    for slot in 100..100 + 2 * FINALITY_LAG {
+        harness.slot(slot).empty().await.confirm().await;
+        harness.expect_flush(slot).await;
+
+        let finalized = slot - FINALITY_LAG;
+        send_to_bank(
+            &harness,
+            make_slot_update(finalized, finalized - 1, SlotStatus::SlotFinalized),
+            finalized,
+        )
+        .await;
+        if finalized >= 100 {
+            harness.expect_account_flush(finalized).await;
+        }
+    }
+    assert!(!harness.coordinator.is_finished());
 }
 
 /// Accounts commit at finalized, 32 slots behind. Every slot also froze a losing bank. The
