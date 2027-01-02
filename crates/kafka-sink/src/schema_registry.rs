@@ -13,9 +13,12 @@ pub struct SchemaDefinition {
     pub subject: String,
     /// The protobuf schema content.
     pub schema: &'static str,
-    /// Index of the message type within the schema (0-indexed from the last message).
-    /// For a schema with only one message, this should be 0.
-    /// For our TokenProgramInstruction which is the last message, this is 0.
+    /// 0-based index of the top-level message declaration within the `.proto` schema
+    /// (in declaration order from the start of the file, per the Confluent Protobuf
+    /// wire format specification).
+    ///
+    /// For a schema with a single top-level message, or when selecting the first
+    /// declared message, this is `0`.
     pub message_index: i32,
 }
 
@@ -133,7 +136,8 @@ fn register_schema(
     schema: &str,
     config: &KafkaSinkConfig,
 ) -> Result<i32, String> {
-    let url = format!("{}/subjects/{}/versions", base_url, subject);
+    let base_url = base_url.trim_end_matches('/');
+    let url = format!("{base_url}/subjects/{subject}/versions");
 
     let request = RegisterSchemaRequest {
         schema_type: "PROTOBUF",
@@ -184,8 +188,9 @@ fn check_schema_registry(
     base_url: &str,
     config: &KafkaSinkConfig,
 ) -> io::Result<()> {
+    let base_url = base_url.trim_end_matches('/');
     let req = client
-        .get(format!("{}/subjects", base_url))
+        .get(format!("{base_url}/subjects"))
         .timeout(std::time::Duration::from_secs(5));
 
     let req = config.apply_schema_registry_auth_if_configured(req);
@@ -211,7 +216,9 @@ pub fn ensure_schemas_registered(
     config: &KafkaSinkConfig,
     schemas: &[SchemaDefinition],
 ) -> io::Result<HashMap<String, RegisteredSchema>> {
-    let base_url = &config.schema_registry_url;
+    config.validate_credentials()?;
+
+    let base_url = config.schema_registry_url.trim_end_matches('/');
     let mut registered = HashMap::new();
 
     let client = reqwest::blocking::Client::builder()
@@ -420,5 +427,55 @@ mod tests {
         let err = check_schema_registry(&client, &config.schema_registry_url, &config).unwrap_err();
 
         assert!(err.to_string().contains("unreachable"));
+    }
+
+    #[test]
+    fn ensure_schemas_registered_trims_trailing_slashes_from_base_url() {
+        let mut server = mockito::Server::new();
+
+        let subjects_mock = server
+            .mock("GET", "/subjects")
+            .with_status(200)
+            .with_body("[]")
+            .create();
+        let register_mock = server
+            .mock("POST", "/subjects/example-value/versions")
+            .with_status(200)
+            .with_body(r#"{"id": 7}"#)
+            .create();
+
+        let config = KafkaSinkConfig {
+            schema_registry_url: format!("{}///", server.url()),
+            ..Default::default()
+        };
+        let schemas = [SchemaDefinition {
+            subject: "example-value".to_string(),
+            schema: "syntax = \"proto3\"; message Example {}",
+            message_index: 0,
+        }];
+
+        let registered = ensure_schemas_registered(&config, &schemas).expect("should register");
+
+        assert_eq!(registered["example-value"].schema_id, 7);
+        subjects_mock.assert();
+        register_mock.assert();
+    }
+
+    #[test]
+    fn ensure_schemas_registered_rejects_incomplete_credentials() {
+        let config = KafkaSinkConfig {
+            schema_registry_url: "http://127.0.0.1:1".to_string(),
+            schema_registry_username: Some("only-user".into()),
+            schema_registry_password: None,
+            ..Default::default()
+        };
+
+        let err = ensure_schemas_registered(&config, &[]).unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("SCHEMA_REGISTRY_PASSWORD is missing"),
+            "{err}"
+        );
     }
 }

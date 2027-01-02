@@ -10,6 +10,10 @@ use rdkafka::{
 use crate::config::KafkaSinkConfig;
 
 pub fn create_producer(config: &KafkaSinkConfig) -> FutureProducer {
+    config
+        .validate_credentials()
+        .expect("Invalid KafkaSinkConfig credentials");
+
     let mut client_config = ClientConfig::new();
 
     client_config
@@ -67,6 +71,8 @@ pub fn initialize_transactional_producer(
     config: &KafkaSinkConfig,
     producer: &FutureProducer,
 ) -> Result<(), String> {
+    config.validate_credentials().map_err(|e| e.to_string())?;
+
     if config.transactional_id.is_none() {
         return Ok(());
     }

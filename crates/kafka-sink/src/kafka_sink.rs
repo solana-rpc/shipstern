@@ -25,6 +25,26 @@ enum TransactionCommitError {
     Failed(SinkError),
 }
 
+#[derive(Debug)]
+enum SlotWriteError {
+    /// Safe to retry from the start of the slot write (non-transactional failure,
+    /// or transactional failure after a clean abort).
+    Retryable(SinkError),
+    /// Must fail fast without retrying: unaborted transaction, fatal/fenced producer
+    /// error, or ambiguous commit outcome (such as commit timeout).
+    Fatal(SinkError),
+}
+
+const DEFAULT_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn queue_timeout_from_config(config: &KafkaSinkConfig) -> Duration {
+    if config.message_timeout_ms == 0 {
+        DEFAULT_QUEUE_TIMEOUT
+    } else {
+        Duration::from_millis(u64::from(config.message_timeout_ms))
+    }
+}
+
 fn kafka_error(context: &str, err: impl std::fmt::Display) -> SinkError {
     format!("{context}: {err}").into()
 }
@@ -80,7 +100,12 @@ async fn run_transactional_op(
     for attempt in 1..=max_attempts {
         match run_blocking(producer, timeout, op).await {
             Ok(()) => return Ok(()),
-            Err(KafkaError::Transaction(txn)) if txn.is_retriable() && attempt < max_attempts => {
+            Err(KafkaError::Transaction(txn))
+                if txn.is_retriable()
+                    && !txn.is_fatal()
+                    && !txn.txn_requires_abort()
+                    && attempt < max_attempts =>
+            {
                 tracing::warn!(
                     attempt,
                     max_attempts,
@@ -115,6 +140,14 @@ async fn commit_transactional_op(
     for attempt in 1..=max_attempts {
         match run_blocking(producer, timeout, op).await {
             Ok(()) => return Ok(()),
+            Err(KafkaError::Transaction(txn)) if txn.is_fatal() => {
+                let err = KafkaError::Transaction(txn);
+
+                return Err(TransactionCommitError::Failed(kafka_error(
+                    context,
+                    transaction_error_context(&err),
+                )));
+            },
             Err(KafkaError::Transaction(txn)) if txn.txn_requires_abort() => {
                 let err = KafkaError::Transaction(txn);
 
@@ -148,7 +181,7 @@ async fn commit_transactional_op(
     unreachable!("max_attempts >= 1")
 }
 
-async fn with_retry<F, Fut, R>(
+async fn with_retry_classified<F, Fut, R>(
     max_attempts: u32,
     backoff: Duration,
     context: &str,
@@ -158,7 +191,7 @@ async fn with_retry<F, Fut, R>(
 ) -> Result<(), SinkError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), SinkError>>,
+    Fut: Future<Output = Result<(), SlotWriteError>>,
     R: FnMut(&SinkError, u32, u32),
 {
     let max_attempts = max_attempts.max(1);
@@ -166,20 +199,54 @@ where
     for attempt in 1..=max_attempts {
         match f().await {
             Ok(()) => return Ok(()),
-            Err(e) if attempt < max_attempts => {
+            Err(SlotWriteError::Retryable(e)) if attempt < max_attempts => {
                 on_retry(&e, attempt, max_attempts);
 
                 sleep(backoff).await;
             },
-            Err(e) => {
+            Err(SlotWriteError::Retryable(e)) => {
                 return Err(format!(
                     "{context} for slot {slot} failed after {attempt} attempts: {e}"
+                )
+                .into());
+            },
+            Err(SlotWriteError::Fatal(e)) => {
+                return Err(format!(
+                    "{context} for slot {slot} failed without retry on attempt {attempt}: {e}"
                 )
                 .into());
             },
         }
     }
     unreachable!("max_attempts >= 1")
+}
+
+#[cfg(feature = "experimental-account-parser")]
+async fn with_retry<F, Fut, R>(
+    max_attempts: u32,
+    backoff: Duration,
+    context: &str,
+    slot: u64,
+    mut f: F,
+    on_retry: R,
+) -> Result<(), SinkError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), SinkError>>,
+    R: FnMut(&SinkError, u32, u32),
+{
+    with_retry_classified(
+        max_attempts,
+        backoff,
+        context,
+        slot,
+        || {
+            let fut = f();
+            async move { fut.await.map_err(SlotWriteError::Retryable) }
+        },
+        on_retry,
+    )
+    .await
 }
 
 #[cfg(feature = "experimental-account-parser")]
@@ -365,7 +432,11 @@ struct SlotWritePlan<'a> {
 }
 
 impl SlotWritePlan<'_> {
-    async fn publish_checkpoint(&self, producer: &FutureProducer) -> Result<(), SinkError> {
+    async fn publish_checkpoint(
+        &self,
+        producer: &FutureProducer,
+        queue_timeout: Duration,
+    ) -> Result<(), SinkError> {
         let slot_key = self.slot.to_string();
 
         producer
@@ -373,7 +444,7 @@ impl SlotWritePlan<'_> {
                 FutureRecord::to(self.checkpoint.topic)
                     .payload(&self.checkpoint.payload)
                     .key(&slot_key),
-                Duration::from_secs(5),
+                queue_timeout,
             )
             .await
             .map_err(|(e, _)| kafka_send_error(self.checkpoint.error_prefix, self.slot, e))?;
@@ -386,6 +457,7 @@ impl SlotWritePlan<'_> {
 struct SlotWriteExecutor {
     producer: Arc<FutureProducer>,
     delivery: DeliveryGuarantee,
+    queue_timeout: Duration,
     write_retry_policy: RetrySettings,
     transaction_retry_policy: RetrySettings,
     transactions_initialized: bool,
@@ -404,6 +476,7 @@ impl SlotWriteExecutor {
         Self {
             producer,
             delivery: DeliveryGuarantee::from_kafka_config(config),
+            queue_timeout: queue_timeout_from_config(config),
             write_retry_policy: RetrySettings::get_write_policy_from_kafka_config(config),
             transaction_retry_policy: RetrySettings::get_transaction_write_policy_from_kafka_config(
                 config,
@@ -450,9 +523,12 @@ impl SlotWriteExecutor {
         .await
     }
 
-    async fn execute(&self, plan: &SlotWritePlan<'_>) -> Result<(), SinkError> {
+    async fn execute(&self, plan: &SlotWritePlan<'_>) -> Result<(), SlotWriteError> {
         match &self.delivery {
-            DeliveryGuarantee::NonTransactional => self.publish_plan(plan).await,
+            DeliveryGuarantee::NonTransactional => self
+                .publish_plan(plan)
+                .await
+                .map_err(SlotWriteError::Retryable),
             DeliveryGuarantee::Transactional { timeout, .. } => {
                 self.execute_transactional(plan, *timeout).await
             },
@@ -464,21 +540,22 @@ impl SlotWriteExecutor {
             self.producer(),
             plan.slot,
             plan.records,
-            Duration::ZERO,
+            self.queue_timeout,
             plan.record_error_prefix,
         )
         .await?;
-        plan.publish_checkpoint(self.producer()).await
+        plan.publish_checkpoint(self.producer(), self.queue_timeout)
+            .await
     }
 
     async fn execute_transactional(
         &self,
         plan: &SlotWritePlan<'_>,
         timeout: Duration,
-    ) -> Result<(), SinkError> {
+    ) -> Result<(), SlotWriteError> {
         // Two retry scopes on purpose: control ops retry locally on transient producer
-        // state, and the slot-level retry replays the whole write after an abort, so
-        // visibility stays atomic per slot.
+        // state, and the slot-level retry replays the whole write only after a clean abort,
+        // so visibility stays atomic per slot and unaborted/ambiguous failures fail fast.
         run_transactional_op(
             self.producer(),
             timeout,
@@ -487,20 +564,16 @@ impl SlotWriteExecutor {
             "Failed to begin Kafka transaction",
             |producer, _| producer.begin_transaction(),
         )
-        .await?;
+        .await
+        .map_err(SlotWriteError::Fatal)?;
 
-        let publish_result = self.publish_plan(plan).await;
-
-        if let Err(err) = publish_result {
+        if let Err(err) = self.publish_plan(plan).await {
             return match self
                 .abort_transaction(plan.slot, "Kafka transactional slot write failed", timeout)
                 .await
             {
-                Ok(()) => Err(err),
-                Err(abort_err) => Err(format!(
-                    "{err}; additionally failed to abort Kafka transaction: {abort_err}"
-                )
-                .into()),
+                Ok(()) => Err(SlotWriteError::Retryable(err)),
+                Err(abort_err) => Err(SlotWriteError::Fatal(format!("{err}; {abort_err}").into())),
             };
         }
 
@@ -516,16 +589,21 @@ impl SlotWriteExecutor {
         {
             Ok(()) => Ok(()),
             Err(TransactionCommitError::AbortRequired(err)) => {
-                self.abort_transaction(
-                    plan.slot,
-                    "Kafka transaction commit requires abort",
-                    timeout,
-                )
-                .await?;
-
-                Err(err)
+                match self
+                    .abort_transaction(
+                        plan.slot,
+                        "Kafka transaction commit requires abort",
+                        timeout,
+                    )
+                    .await
+                {
+                    Ok(()) => Err(SlotWriteError::Retryable(err)),
+                    Err(abort_err) => {
+                        Err(SlotWriteError::Fatal(format!("{err}; {abort_err}").into()))
+                    },
+                }
             },
-            Err(TransactionCommitError::Failed(err)) => Err(err),
+            Err(TransactionCommitError::Failed(err)) => Err(SlotWriteError::Fatal(err)),
         }
     }
 
@@ -612,13 +690,15 @@ impl TransactionSlotSink {
         let write_retry_policy = self.executor.write_retry_policy();
 
         while let Some(ix_slot) = rx.recv().await {
-            with_retry(
+            with_retry_classified(
                 write_retry_policy.max_attempts,
                 write_retry_policy.backoff,
                 "Kafka write",
                 ix_slot.slot,
                 || async {
-                    let plan = self.build_slot_write_plan(&ix_slot)?;
+                    let plan = self
+                        .build_slot_write_plan(&ix_slot)
+                        .map_err(SlotWriteError::Fatal)?;
 
                     self.executor.execute(&plan).await
                 },
@@ -721,13 +801,15 @@ impl AccountSlotSink {
         let write_retry_policy = self.executor.write_retry_policy();
 
         while let Some(acct_slot) = rx.recv().await {
-            with_retry(
+            with_retry_classified(
                 write_retry_policy.max_attempts,
                 write_retry_policy.backoff,
                 "Account slot write",
                 acct_slot.slot,
                 || async {
-                    let plan = self.build_slot_write_plan(&acct_slot)?;
+                    let plan = self
+                        .build_slot_write_plan(&acct_slot)
+                        .map_err(SlotWriteError::Fatal)?;
 
                     self.executor.execute(&plan).await
                 },
@@ -1360,6 +1442,235 @@ mod tests {
         assert_eq!(
             obj.get("fallback_account_count").and_then(|v| v.as_u64()),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn queue_timeout_is_bounded_and_non_zero() {
+        assert_eq!(
+            queue_timeout_from_config(&KafkaSinkConfig::default()),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            queue_timeout_from_config(&KafkaSinkConfig {
+                message_timeout_ms: 2_500,
+                ..Default::default()
+            }),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            queue_timeout_from_config(&KafkaSinkConfig {
+                message_timeout_ms: 0,
+                ..Default::default()
+            }),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_plan_waits_for_full_queue_instead_of_using_zero_timeout() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        cluster
+            .create_topic("decoded.ix", 1, 1)
+            .expect("create topic");
+        cluster
+            .create_topic("transaction.slots", 1, 1)
+            .expect("create slots topic");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            queue_buffering_max_messages: 1,
+            message_timeout_ms: 5_000,
+            ..Default::default()
+        };
+
+        let producer = Arc::new(create_producer(&config));
+        let executor = SlotWriteExecutor::from_kafka_config(&config, producer);
+
+        let records = vec![
+            record("decoded.ix", RecordKind::Instruction, true),
+            record("decoded.ix", RecordKind::Instruction, true),
+            record("decoded.ix", RecordKind::Instruction, true),
+        ];
+        let plan = SlotWritePlan {
+            slot: 1,
+            records: &records,
+            record_error_prefix: "Kafka write failed",
+            checkpoint: SlotCheckpointRecord {
+                topic: "transaction.slots",
+                payload: r#"{"slot":1}"#.to_string(),
+                error_prefix: "Failed to publish slot checkpoint",
+                log: SlotCheckpointLog::Transaction(TransactionCheckpointLog {
+                    decoded_instruction_count: 3,
+                    decode_filtered_instruction_count: 0,
+                    decode_error_instruction_count: 0,
+                    fallback_instruction_count: 0,
+                    transaction_status_failed_count: 0,
+                    transaction_status_succeeded_count: 1,
+                }),
+            },
+        };
+
+        executor
+            .publish_plan(&plan)
+            .await
+            .expect("non-zero queue timeout should drain queue instead of returning QueueFull");
+    }
+
+    #[tokio::test]
+    async fn with_retry_classified_fails_fast_on_fatal_and_retries_retryable() {
+        let mut fatal_attempts = 0u32;
+        let err = with_retry_classified(
+            4,
+            Duration::ZERO,
+            "Kafka write",
+            99,
+            || {
+                fatal_attempts += 1;
+                async { Err(SlotWriteError::Fatal("ambiguous commit".into())) }
+            },
+            |_, _, _| panic!("fatal error must not trigger retry callback"),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(fatal_attempts, 1);
+        assert!(err.to_string().contains("failed without retry"), "{err}");
+
+        let mut retry_attempts = 0u32;
+        let mut retry_callbacks = 0u32;
+        with_retry_classified(
+            3,
+            Duration::ZERO,
+            "Kafka write",
+            99,
+            || {
+                retry_attempts += 1;
+                let attempt = retry_attempts;
+                async move {
+                    if attempt < 3 {
+                        Err(SlotWriteError::Retryable("aborted cleanly".into()))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
+            |_, _, _| retry_callbacks += 1,
+        )
+        .await
+        .expect("retryable error should eventually succeed");
+
+        assert_eq!(retry_attempts, 3);
+        assert_eq!(retry_callbacks, 2);
+    }
+
+    #[tokio::test]
+    async fn transactional_commit_timeout_is_fatal_and_not_retried() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        cluster
+            .create_topic("decoded.ix", 1, 1)
+            .expect("create topic");
+        cluster
+            .create_topic("transaction.slots", 1, 1)
+            .expect("create slots topic");
+
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            transactional_id: Some("commit-timeout-fatal-test".to_string()),
+            message_timeout_ms: 5_000,
+            transaction_timeout_ms: 5_000,
+            kafka_write_max_attempts: 3,
+            kafka_transaction_op_max_attempts: 1,
+            kafka_retry_backoff_ms: 0,
+            ..Default::default()
+        };
+
+        let producer = Arc::new(create_producer(&config));
+        producer
+            .init_transactions(Duration::from_secs(5))
+            .expect("init transactions");
+
+        let mut executor = SlotWriteExecutor::from_kafka_config_with_initialized_transactions(
+            &config,
+            Arc::clone(&producer),
+            true,
+        );
+        // Use a short commit timeout while keeping message_timeout_ms generous so
+        // publish_plan succeeds and commit_transaction deterministically times out.
+        executor.delivery = DeliveryGuarantee::Transactional {
+            transactional_id: "commit-timeout-fatal-test".to_string(),
+            timeout: Duration::from_millis(100),
+        };
+
+        let records = vec![record("decoded.ix", RecordKind::Instruction, true)];
+        let plan = SlotWritePlan {
+            slot: 7,
+            records: &records,
+            record_error_prefix: "Kafka write failed",
+            checkpoint: SlotCheckpointRecord {
+                topic: "transaction.slots",
+                payload: r#"{"slot":7}"#.to_string(),
+                error_prefix: "Failed to publish slot checkpoint",
+                log: SlotCheckpointLog::Transaction(TransactionCheckpointLog {
+                    decoded_instruction_count: 1,
+                    decode_filtered_instruction_count: 0,
+                    decode_error_instruction_count: 0,
+                    fallback_instruction_count: 0,
+                    transaction_status_failed_count: 0,
+                    transaction_status_succeeded_count: 1,
+                }),
+            },
+        };
+
+        cluster
+            .broker_round_trip_time(1, Duration::from_millis(400))
+            .expect("slow broker");
+
+        let err = executor.execute(&plan).await.unwrap_err();
+        assert!(
+            matches!(err, SlotWriteError::Fatal(_)),
+            "timed-out commit must be Fatal, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transactional_begin_failure_fails_fast_without_slot_retry() {
+        let cluster = MockCluster::<DefaultProducerContext>::new(1).expect("mock cluster");
+        let config = KafkaSinkConfig {
+            brokers: cluster.bootstrap_servers(),
+            transactional_id: Some("uninitialized-begin-fatal-test".to_string()),
+            kafka_write_max_attempts: 3,
+            kafka_transaction_op_max_attempts: 1,
+            kafka_retry_backoff_ms: 0,
+            ..Default::default()
+        };
+
+        // Producer is NOT initialized, so begin_transaction fails with State.
+        let producer = Arc::new(create_producer(&config));
+        let sink = TransactionSlotSink::new_preinitialized(config, producer);
+
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(InstructionSlot {
+            slot: 12,
+            bank_id: 1,
+            parent_slot: 11,
+            blockhash: Default::default(),
+            executed_transaction_count: 0,
+            records: vec![],
+            filtered_instruction_count: 0,
+            failed_instruction_count: 0,
+            transaction_status_failed_count: 0,
+            transaction_status_succeeded_count: 0,
+        })
+        .await
+        .expect("send slot");
+        drop(tx);
+
+        let err = sink.run(rx).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed without retry on attempt 1"),
+            "expected fail-fast without retry, got: {err}"
         );
     }
 }

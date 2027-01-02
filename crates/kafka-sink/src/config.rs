@@ -132,37 +132,58 @@ pub struct KafkaSinkConfig {
 
 impl fmt::Debug for KafkaSinkConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // No `..`, so adding a new field fails to compile until it is listed here
+        // (and redacted if sensitive).
+        let Self {
+            brokers,
+            schema_registry_url,
+            transaction_slots_topic,
+            account_slots_topic,
+            account_mode,
+            buffer_size,
+            message_timeout_ms,
+            queue_buffering_max_messages,
+            batch_num_messages,
+            compression_type,
+            transactional_id,
+            transaction_timeout_ms,
+            kafka_write_max_attempts,
+            kafka_transaction_op_max_attempts,
+            kafka_retry_backoff_ms,
+            sasl_username,
+            sasl_password,
+            schema_registry_username,
+            schema_registry_password,
+        } = self;
+
         f.debug_struct("KafkaSinkConfig")
-            .field("brokers", &self.brokers)
-            .field("schema_registry_url", &self.schema_registry_url)
-            .field("transaction_slots_topic", &self.transaction_slots_topic)
-            .field("account_slots_topic", &self.account_slots_topic)
-            .field("account_mode", &self.account_mode)
-            .field("buffer_size", &self.buffer_size)
-            .field("message_timeout_ms", &self.message_timeout_ms)
-            .field(
-                "queue_buffering_max_messages",
-                &self.queue_buffering_max_messages,
-            )
-            .field("batch_num_messages", &self.batch_num_messages)
-            .field("producer_compression_type", &self.compression_type.as_str())
-            .field("transactional_id", &self.transactional_id)
-            .field("transaction_timeout_ms", &self.transaction_timeout_ms)
-            .field("kafka_write_max_attempts", &self.kafka_write_max_attempts)
+            .field("brokers", brokers)
+            .field("schema_registry_url", schema_registry_url)
+            .field("transaction_slots_topic", transaction_slots_topic)
+            .field("account_slots_topic", account_slots_topic)
+            .field("account_mode", account_mode)
+            .field("buffer_size", buffer_size)
+            .field("message_timeout_ms", message_timeout_ms)
+            .field("queue_buffering_max_messages", queue_buffering_max_messages)
+            .field("batch_num_messages", batch_num_messages)
+            .field("producer_compression_type", &compression_type.as_str())
+            .field("transactional_id", transactional_id)
+            .field("transaction_timeout_ms", transaction_timeout_ms)
+            .field("kafka_write_max_attempts", kafka_write_max_attempts)
             .field(
                 "kafka_transaction_op_max_attempts",
-                &self.kafka_transaction_op_max_attempts,
+                kafka_transaction_op_max_attempts,
             )
-            .field("kafka_retry_backoff_ms", &self.kafka_retry_backoff_ms)
-            .field("sasl_username", &self.sasl_username)
+            .field("kafka_retry_backoff_ms", kafka_retry_backoff_ms)
+            .field("sasl_username", sasl_username)
             .field(
                 "sasl_password",
-                &self.sasl_password.as_ref().map(|_| "[REDACTED]"),
+                &sasl_password.as_ref().map(|_| "[REDACTED]"),
             )
-            .field("schema_registry_username", &self.schema_registry_username)
+            .field("schema_registry_username", schema_registry_username)
             .field(
                 "schema_registry_password",
-                &self.schema_registry_password.as_ref().map(|_| "[REDACTED]"),
+                &schema_registry_password.as_ref().map(|_| "[REDACTED]"),
             )
             .finish()
     }
@@ -419,5 +440,25 @@ mod tests {
 
         let err = config.validate_credentials().unwrap_err();
         assert!(err.to_string().contains("transactional_id"));
+    }
+
+    #[test]
+    fn debug_redacts_passwords() {
+        let config = KafkaSinkConfig {
+            sasl_username: Some("kafka-user".into()),
+            sasl_password: Some("super-secret-kafka-pass".into()),
+            schema_registry_username: Some("sr-user".into()),
+            schema_registry_password: Some("super-secret-sr-pass".into()),
+            ..KafkaSinkConfig::default()
+        };
+
+        let formatted = format!("{config:?}");
+
+        assert!(
+            !formatted.contains("super-secret-kafka-pass"),
+            "{formatted}"
+        );
+        assert!(!formatted.contains("super-secret-sr-pass"), "{formatted}");
+        assert!(formatted.contains("[REDACTED]"), "{formatted}");
     }
 }
